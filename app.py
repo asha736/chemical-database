@@ -1,5 +1,3 @@
-import gc
-import io
 import os
 import re
 import sqlite3
@@ -19,8 +17,7 @@ st.title("🧪 Global Chemical & Regulatory Substance Database")
 PRESET_SOURCES = {
     "US EPA TSCA Inventory (86,700+ Chemicals)": "https://www.epa.gov/tsca-inventory/how-access-tsca-inventory",
     "California Prop 65 List (Direct Excel)": "https://oehha.ca.gov/sites/default/files/media/downloads/proposition-65//p65chemicalslist.xlsx",
-    "EU REACH SVHC Candidate List (EU Open Data Portal)": "https://data.europa.eu/data/datasets/candidate-list-of-substances-of-very-high-concern-for-authorisation?locale=en",
-    "EU REACH SVHC Candidate List Package": "https://echa.europa.eu/candidate-list-package",
+    "EU REACH SVHC Candidate List (EU Open Data API)": "https://data.europa.eu/api/hub/search/datasets/candidate-list-of-substances-of-very-high-concern-for-authorisation",
 }
 
 CAS_REGEX = re.compile(r"^\d{2,7}-\d{2}-\d$")
@@ -408,7 +405,7 @@ def process_zip_bytes(zip_bytes, source_label, progress_bar=None, status_text=No
 def smart_get(url):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept": "application/json, text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
     resp = requests.get(url, headers=headers, timeout=40)
     resp.raise_for_status()
@@ -420,6 +417,29 @@ def fetch_from_url(target_url, custom_label=None):
     try:
         response = smart_get(target_url)
         content_type = response.headers.get("Content-Type", "").lower()
+
+        # Handle JSON API responses (such as data.europa.eu dataset metadata)
+        if "json" in content_type or target_url.startswith("https://data.europa.eu/api/"):
+            data = response.json()
+            distributions = data.get("result", {}).get("distributions", [])
+            for dist in distributions:
+                fmt = str(dist.get("format", {}).get("id", "")).lower()
+                access_urls = dist.get("access_url", []) + dist.get("download_url", [])
+                for u in access_urls:
+                    if any(ext in fmt or ext in u.lower() for ext in ("csv", "xlsx", "xls", "zip")):
+                        try:
+                            file_resp = smart_get(u)
+                            if "csv" in fmt or u.lower().endswith(".csv"):
+                                ok, msg = stream_csv_to_db(file_resp.content, source_label)
+                            elif "zip" in fmt or u.lower().endswith(".zip"):
+                                ok, msg = process_zip_bytes(file_resp.content, source_label)
+                            else:
+                                ok, msg = stream_excel_to_db(io.BytesIO(file_resp.content), source_label)
+                            if ok:
+                                return True, f"Synced from EU Open Data: {msg}"
+                        except Exception:
+                            continue
+            return False, "No cloud-accessible CSV/Excel mirror found in EU Open Data distributions."
 
         if "zip" in content_type or target_url.lower().endswith(".zip"):
             return process_zip_bytes(response.content, source_label)
@@ -481,10 +501,7 @@ st.sidebar.subheader("1. Auto-Sync Open Feeds")
 selected_presets = st.sidebar.multiselect(
     "Select feeds to sync:",
     options=list(PRESET_SOURCES.keys()),
-    default=[
-        "US EPA TSCA Inventory (86,700+ Chemicals)",
-        "California Prop 65 List (Direct Excel)",
-    ],
+    default=list(PRESET_SOURCES.keys()),
 )
 
 if st.sidebar.button("🚀 Sync Selected Feeds", type="primary"):
