@@ -1,9 +1,14 @@
 import gc
+import io
+import re
 import sqlite3
+from urllib.parse import urljoin
 import openpyxl
 import pandas as pd
 import requests
 import streamlit as st
+from bs4 import BeautifulSoup
+from curl_cffi import requests as cffi_requests
 
 # --- PAGE CONFIGURATION ---
 st.set_page_config(page_title="Chemical Substance Database", layout="wide")
@@ -14,10 +19,9 @@ st.title("🧪 High-Volume Chemical & Regulatory Substance Database")
 @st.cache_resource
 def get_connection():
     conn = sqlite3.connect("chemicals.db", check_same_thread=False)
-    # Speed optimizations for 1M+ row inserts and fast searches
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = NORMAL;")
-    conn.execute("PRAGMA cache_size = -64000;")  # 64MB cache
+    conn.execute("PRAGMA cache_size = -64000;")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS substances (
             cas_number TEXT PRIMARY KEY,
@@ -50,7 +54,16 @@ def detect_columns(headers):
         (
             i
             for i, c in enumerate(clean_headers)
-            if "name" in c or "substance" in c or "chemical" in c
+            if any(
+                k in c
+                for k in [
+                    "name",
+                    "substance",
+                    "chemical",
+                    "description",
+                    "ident",
+                ]
+            )
         ),
         None,
     )
@@ -60,7 +73,16 @@ def detect_columns(headers):
             for i, c in enumerate(clean_headers)
             if any(
                 k in c
-                for k in ["status", "limit", "reason", "category", "list"]
+                for k in [
+                    "status",
+                    "limit",
+                    "reason",
+                    "category",
+                    "list",
+                    "ec",
+                    "entry",
+                    "group",
+                ]
             )
         ),
         None,
@@ -84,11 +106,155 @@ def bulk_upsert_batch(cursor, batch):
     )
 
 
+def ingest_dataframe(df, source_label):
+    """Validates and bulk-inserts any pandas DataFrame into SQLite."""
+    cas_idx, name_idx, status_idx = detect_columns(df.columns)
+    if cas_idx is None or name_idx is None:
+        return (
+            False,
+            f"Found columns {list(df.columns)}, but need 'CAS' and 'Substance/Chemical Name'.",
+        )
+
+    cursor = conn.cursor()
+    batch = []
+    for row in df.itertuples(index=False):
+        cas = str(row[cas_idx]).strip()
+        name = str(row[name_idx]).strip()
+        status = (
+            str(row[status_idx]).strip() if status_idx is not None else "Listed"
+        )
+        if cas and cas.lower() not in ("nan", "none", "", "-"):
+            batch.append((cas, name, status, source_label))
+
+    if not batch:
+        return False, "No valid CAS numbers found in the extracted data."
+
+    bulk_upsert_batch(cursor, batch)
+    conn.commit()
+    return True, f"Successfully synced {len(batch):,} substances."
+
+
+def smart_get(url):
+    """Fetches a URL using a real Chrome TLS fingerprint to bypass 403 blocks."""
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.google.com/",
+    }
+    try:
+        resp = cffi_requests.get(
+            url, impersonate="chrome", headers=headers, timeout=25
+        )
+        resp.raise_for_status()
+        return resp
+    except Exception:
+        # Fallback to standard requests with browser headers
+        headers["User-Agent"] = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        resp = requests.get(url, headers=headers, timeout=25)
+        resp.raise_for_status()
+        return resp
+
+
+def extract_cas_from_text(text, source_url):
+    """Fallback parser: extracts CAS numbers (e.g., 50-00-0) and adjacent names from raw page text/JSON."""
+    # Matches standard CAS format: 2-7 digits, hyphen, 2 digits, hyphen, 1 check digit
+    matches = re.findall(
+        r'"([^"]{3,120})"\s*[,:]\s*"(\d{2,7}-\d{2}-\d)"|(\d{2,7}-\d{2}-\d)\s+([A-Za-z0-9\(\)\[\]\-\s,]{4,100})',
+        text,
+    )
+    batch = []
+    seen = set()
+    for m in matches:
+        if m[1]:
+            name, cas = m[0].strip(), m[1].strip()
+        else:
+            cas, name = m[2].strip(), m[3].strip()
+        if cas not in seen and len(name) > 2:
+            seen.add(cas)
+            batch.append((cas, name, "Extracted from Portal", source_url))
+
+    if not batch:
+        return False, "No structured tables or CAS records detected on this page."
+
+    cursor = conn.cursor()
+    bulk_upsert_batch(cursor, batch)
+    conn.commit()
+    return (
+        True,
+        f"Bypassed 403 block and extracted {len(batch):,} substances directly from portal data.",
+    )
+
+
+def fetch_from_url(target_url):
+    """Multi-method fetcher: bypasses 403, checks direct CSV/Excel feeds, HTML tables, and embedded JSON."""
+    try:
+        response = smart_get(target_url)
+        content_type = response.headers.get("Content-Type", "").lower()
+
+        # Case 1: URL itself is a direct CSV or Excel export link
+        if "csv" in content_type or target_url.lower().endswith(".csv"):
+            df = pd.read_csv(io.BytesIO(response.content), dtype=str)
+            return ingest_dataframe(df, target_url)
+
+        if (
+            "spreadsheet" in content_type
+            or "excel" in content_type
+            or target_url.lower().endswith((".xlsx", ".xls"))
+        ):
+            df = pd.read_excel(io.BytesIO(response.content), dtype=str)
+            return ingest_dataframe(df, target_url)
+
+        html_text = response.text
+
+        # Case 2: Page contains an embedded download link for .csv or .xlsx (common on ECHA list pages)
+        soup = BeautifulSoup(html_text, "lxml")
+        for a in soup.find_all("a", href=True):
+            href = a["href"]
+            if any(ext in href.lower() for ext in [".csv", ".xlsx", ".xls"]):
+                file_url = urljoin(target_url, href)
+                try:
+                    file_resp = smart_get(file_url)
+                    if ".csv" in href.lower():
+                        df = pd.read_csv(
+                            io.BytesIO(file_resp.content), dtype=str
+                        )
+                    else:
+                        df = pd.read_excel(
+                            io.BytesIO(file_resp.content), dtype=str
+                        )
+                    ok, msg = ingest_dataframe(df, file_url)
+                    if ok:
+                        return True, f"Auto-downloaded official dataset: {msg}"
+                except Exception:
+                    continue
+
+        # Case 3: Standard HTML tables on the webpage
+        try:
+            tables = pd.read_html(io.StringIO(html_text))
+            if tables:
+                largest_table = max(tables, key=len)
+                ok, msg = ingest_dataframe(largest_table, target_url)
+                if ok:
+                    return True, msg
+        except ValueError:
+            pass
+
+        # Case 4: Dynamic JavaScript/API portal (like chem.echa.europa.eu)
+        return extract_cas_from_text(html_text, target_url)
+
+    except Exception as e:
+        return (
+            False,
+            f"Could not read URL ({e}). Tip: Paste the specific list page URL (e.g., ECHA Candidate List page) rather than the homepage.",
+        )
+
+
 def stream_excel_to_db(uploaded_file, progress_bar, status_text):
     """Streams .xlsx rows in chunks so 1,000,000+ rows never overload RAM."""
-    wb = openpyxl.load_workbook(
-        uploaded_file, read_only=True, data_only=True
-    )
+    wb = openpyxl.load_workbook(uploaded_file, read_only=True, data_only=True)
     ws = wb.active
     rows_iter = ws.iter_rows(values_only=True)
 
@@ -192,60 +358,16 @@ def stream_csv_to_db(uploaded_file, progress_bar, status_text):
     return True, f"Successfully synced {total_processed:,} substances."
 
 
-def fetch_from_url(target_url):
-    """Attempts to read HTML tables directly from a public webpage."""
-    try:
-        headers = {"User-Agent": "Mozilla/5.0"}
-        response = requests.get(target_url, headers=headers, timeout=20)
-        response.raise_for_status()
-
-        tables = pd.read_html(response.text)
-        if not tables:
-            return (
-                False,
-                "No readable data tables found. Please use Excel/CSV upload.",
-            )
-
-        df = max(tables, key=len)
-        cas_idx, name_idx, status_idx = detect_columns(df.columns)
-        if cas_idx is None or name_idx is None:
-            return (
-                False,
-                "Web table lacks clear 'CAS' and 'Substance/Name' headers.",
-            )
-
-        cursor = conn.cursor()
-        batch = []
-        for row in df.itertuples(index=False):
-            cas = str(row[cas_idx]).strip()
-            name = str(row[name_idx]).strip()
-            status = (
-                str(row[status_idx]).strip() if status_idx is not None else "Listed"
-            )
-            if cas and cas.lower() != "nan":
-                batch.append((cas, name, status, target_url))
-
-        bulk_upsert_batch(cursor, batch)
-        conn.commit()
-        return True, f"Successfully synced {len(batch):,} substances from URL."
-
-    except Exception as e:
-        return (
-            False,
-            f"Website could not be read automatically ({e}). Use Excel/CSV upload instead.",
-        )
-
-
 # --- SIDEBAR: DATA INGESTION ---
 st.sidebar.header("📥 Update Database")
 
 # Option A: URL Sync
-st.sidebar.subheader("1. Sync from Official URL")
-url_input = st.sidebar.text_input("Paste public webpage URL:")
+st.sidebar.subheader("1. Auto-Sync from Official URL")
+url_input = st.sidebar.text_input("Paste official list or dataset URL:")
 if st.sidebar.button("Fetch & Update from URL"):
     if url_input:
-        with st.spinner("Reading website..."):
-            success, message = fetch_from_url(url_input)
+        with st.spinner("Bypassing bot blocks & scanning official source..."):
+            success, message = fetch_from_url(url_input.strip())
             if success:
                 st.sidebar.success(message)
             else:
@@ -257,7 +379,6 @@ st.sidebar.markdown("---")
 
 # Option B: High-Volume Manual Upload
 st.sidebar.subheader("2. Bulk Excel / CSV Upload (1M+ Rows)")
-st.sidebar.caption("Tip: .csv uploads 5x faster than .xlsx for 1M+ rows.")
 uploaded_file = st.sidebar.file_uploader(
     "Upload .xlsx or .csv", type=["xlsx", "csv"]
 )
@@ -283,7 +404,6 @@ if uploaded_file is not None:
         except Exception as e:
             st.sidebar.error(f"Error reading file: {e}")
         finally:
-            # Free uploaded file buffer from RAM
             del uploaded_file
             gc.collect()
 
@@ -308,9 +428,7 @@ if search_query:
     """
     param = f"%{search_query.strip()}%"
     df_display = pd.read_sql_query(sql, conn, params=(param, param))
-    st.caption(
-        f"Showing up to 500 matching results for '{search_query}'."
-    )
+    st.caption(f"Showing up to 500 matching results for '{search_query}'.")
 else:
     sql = """
         SELECT cas_number AS 'CAS Number',
