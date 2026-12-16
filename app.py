@@ -302,4 +302,334 @@ def extract_cas_from_text(text, source_label):
     cursor = conn.cursor()
     bulk_upsert_batch(cursor, batch)
     conn.commit()
-    return True, f"Successfully extracted {len(batch):
+    return True, f"Successfully extracted {len(batch):,} substances."
+
+
+def fetch_from_url(target_url, custom_label=None):
+    """Automatically opens and syncs ZIPs, CSVs, Excel files, HTML tables, or JS portals."""
+    source_label = custom_label or target_url
+    try:
+        response = smart_get(target_url)
+        content_type = response.headers.get("Content-Type", "").lower()
+
+        # 1. Direct ZIP download
+        if "zip" in content_type or target_url.lower().endswith(".zip"):
+            return process_zip_bytes(response.content, source_label)
+
+        # 2. Direct CSV download
+        if "csv" in content_type or target_url.lower().endswith(".csv"):
+            return stream_csv_to_db(io.BytesIO(response.content), source_label)
+
+        # 3. Direct Excel download
+        if (
+            "spreadsheet" in content_type
+            or "excel" in content_type
+            or target_url.lower().endswith((".xlsx", ".xls"))
+        ):
+            return stream_excel_to_db(io.BytesIO(response.content), source_label)
+
+        html_text = response.text
+
+        # 4. Auto-discover embedded .zip, .csv, or .xlsx download links on the page
+        if "markdown" not in content_type:
+            soup = BeautifulSoup(html_text, "lxml")
+            for a in soup.find_all("a", href=True):
+                href = a["href"]
+                link_text = a.get_text(" ", strip=True).lower()
+                if ".zip" in href.lower() and "access" not in link_text:
+                    file_url = urljoin(target_url, href)
+                    try:
+                        file_resp = smart_get(file_url)
+                        ok, msg = process_zip_bytes(
+                            file_resp.content, source_label
+                        )
+                        if ok:
+                            return True, f"Auto-extracted ZIP: {msg}"
+                    except Exception:
+                        continue
+
+            for a in soup.find_all("a", href=True):
+                href = a["href"]
+                if any(
+                    ext in href.lower() for ext in [".csv", ".xlsx", ".xls"]
+                ):
+                    file_url = urljoin(target_url, href)
+                    try:
+                        file_resp = smart_get(file_url)
+                        if ".csv" in href.lower():
+                            ok, msg = stream_csv_to_db(
+                                io.BytesIO(file_resp.content), source_label
+                            )
+                        else:
+                            ok, msg = stream_excel_to_db(
+                                io.BytesIO(file_resp.content), source_label
+                            )
+                        if ok:
+                            return True, f"Auto-downloaded dataset: {msg}"
+                    except Exception:
+                        continue
+
+            # 5. HTML tables on the page
+            try:
+                tables = pd.read_html(io.StringIO(html_text))
+                if tables:
+                    largest_table = max(tables, key=len)
+                    ok, msg = ingest_dataframe(largest_table, source_label)
+                    if ok:
+                        return True, msg
+            except ValueError:
+                pass
+
+        # 6. Markdown/JS portal fallback parser
+        return extract_cas_from_text(html_text, source_label)
+
+    except Exception as e:
+        return False, f"Sync failed ({e})."
+
+
+def stream_excel_to_db(
+    file_obj, source_label, progress_bar=None, status_text=None
+):
+    """Streams .xlsx rows in chunks so 1,000,000+ rows never overload RAM."""
+    wb = openpyxl.load_workbook(file_obj, read_only=True, data_only=True)
+    ws = wb.active
+    rows_iter = ws.iter_rows(values_only=True)
+
+    try:
+        headers = next(rows_iter)
+    except StopIteration:
+        wb.close()
+        return False, "The Excel file is empty."
+
+    cas_idx, name_idx, status_idx = detect_columns(headers)
+    if cas_idx is None or name_idx is None:
+        wb.close()
+        return (
+            False,
+            "Header row must contain 'CAS' and 'Substance/Chemical Name' columns.",
+        )
+
+    cursor = conn.cursor()
+    batch = []
+    batch_size = 50000
+    total_processed = 0
+
+    for row in rows_iter:
+        if not row or len(row) <= max(cas_idx, name_idx):
+            continue
+        cas = str(row[cas_idx]).strip() if row[cas_idx] is not None else ""
+        name = str(row[name_idx]).strip() if row[name_idx] is not None else ""
+        status = (
+            str(row[status_idx]).strip()
+            if (
+                status_idx is not None
+                and len(row) > status_idx
+                and row[status_idx] is not None
+            )
+            else "Listed"
+        )
+
+        if cas and cas.lower() not in ("nan", "none", ""):
+            batch.append((cas, name, status, source_label))
+
+        if len(batch) >= batch_size:
+            bulk_upsert_batch(cursor, batch)
+            conn.commit()
+            total_processed += len(batch)
+            batch.clear()
+            if status_text:
+                status_text.text(f"Synced {total_processed:,} rows...")
+
+    if batch:
+        bulk_upsert_batch(cursor, batch)
+        conn.commit()
+        total_processed += len(batch)
+        batch.clear()
+
+    wb.close()
+    gc.collect()
+    if progress_bar:
+        progress_bar.progress(100)
+    return True, f"Successfully synced {total_processed:,} substances."
+
+
+def stream_csv_to_db(
+    file_obj, source_label, progress_bar=None, status_text=None
+):
+    """Streams .csv files in 50,000-row chunks."""
+    cursor = conn.cursor()
+    total_processed = 0
+
+    for chunk in pd.read_csv(
+        file_obj, chunksize=50000, dtype=str, keep_default_na=False
+    ):
+        cas_idx, name_idx, status_idx = detect_columns(chunk.columns)
+        if cas_idx is None or name_idx is None:
+            return (
+                False,
+                f"Columns found: {list(chunk.columns)}. Need 'CAS' and 'Name/Substance'.",
+            )
+
+        cas_col = chunk.columns[cas_idx]
+        name_col = chunk.columns[name_idx]
+        status_col = chunk.columns[status_idx] if status_idx is not None else None
+
+        batch = []
+        for row in chunk.itertuples(index=False):
+            cas = str(getattr(row, cas_col, "")).strip()
+            name = str(getattr(row, name_col, "")).strip()
+            status = (
+                str(getattr(row, status_col, "Listed")).strip()
+                if status_col
+                else "Listed"
+            )
+            if cas and cas.lower() not in ("nan", "none", ""):
+                batch.append((cas, name, status, source_label))
+
+        if batch:
+            bulk_upsert_batch(cursor, batch)
+            conn.commit()
+            total_processed += len(batch)
+            if status_text:
+                status_text.text(f"Synced {total_processed:,} rows...")
+
+    gc.collect()
+    if progress_bar:
+        progress_bar.progress(100)
+    return True, f"Successfully synced {total_processed:,} substances."
+
+
+# --- SIDEBAR: DATA INGESTION ---
+st.sidebar.header("📥 Auto-Sync Regulatory Lists")
+
+st.sidebar.subheader("1. Built-In Global Lists")
+selected_presets = st.sidebar.multiselect(
+    "Select regulatory lists to sync:",
+    options=list(PRESET_SOURCES.keys()),
+    default=list(PRESET_SOURCES.keys()),
+)
+
+if st.sidebar.button("🚀 Auto-Sync Selected Lists", type="primary"):
+    if not selected_presets:
+        st.sidebar.warning("Select at least one regulatory list.")
+    else:
+        for label in selected_presets:
+            url = PRESET_SOURCES[label]
+            with st.sidebar.status(f"Opening {label}...", expanded=False) as status:
+                ok, msg = fetch_from_url(url, custom_label=label)
+                if ok:
+                    status.update(label=f"✅ {label}: {msg}", state="complete")
+                else:
+                    status.update(label=f"⚠️ {label}: {msg}", state="error")
+
+st.sidebar.markdown("---")
+
+st.sidebar.subheader("2. Any Other Website URL")
+url_input = st.sidebar.text_input("Paste any official webpage, CSV, Excel, or ZIP URL:")
+if st.sidebar.button("Fetch & Sync Custom URL"):
+    if url_input:
+        with st.spinner("Auto-unblocking & reading website..."):
+            success, message = fetch_from_url(url_input.strip())
+            if success:
+                st.sidebar.success(message)
+            else:
+                st.sidebar.error(message)
+    else:
+        st.sidebar.warning("Please enter a URL first.")
+
+st.sidebar.markdown("---")
+
+st.sidebar.subheader("3. Optional File Upload (1M+ Rows)")
+uploaded_file = st.sidebar.file_uploader(
+    "Upload .xlsx, .csv, or .zip", type=["xlsx", "csv", "zip"]
+)
+if uploaded_file is not None:
+    if st.sidebar.button("Import File Data"):
+        progress_bar = st.sidebar.progress(10)
+        status_text = st.sidebar.empty()
+        status_text.text("Starting stream import...")
+        try:
+            fname = uploaded_file.name.lower()
+            if fname.endswith(".zip"):
+                success, message = process_zip_bytes(
+                    uploaded_file.read(),
+                    f"ZIP: {uploaded_file.name}",
+                    progress_bar,
+                    status_text,
+                )
+            elif fname.endswith(".csv"):
+                success, message = stream_csv_to_db(
+                    uploaded_file,
+                    f"CSV: {uploaded_file.name}",
+                    progress_bar,
+                    status_text,
+                )
+            else:
+                success, message = stream_excel_to_db(
+                    uploaded_file,
+                    f"Excel: {uploaded_file.name}",
+                    progress_bar,
+                    status_text,
+                )
+
+            if success:
+                st.sidebar.success(message)
+            else:
+                st.sidebar.error(message)
+        except Exception as e:
+            st.sidebar.error(f"Error reading file: {e}")
+        finally:
+            del uploaded_file
+            gc.collect()
+
+# --- MAIN AREA: FAST DATABASE SEARCH & FILTER ---
+col1, col2 = st.columns(2)
+total_rows = conn.execute("SELECT COUNT(*) FROM substances").fetchone()[0]
+unique_cas = conn.execute(
+    "SELECT COUNT(DISTINCT cas_number) FROM substances"
+).fetchone()[0]
+col1.metric("Total Regulatory Records", f"{total_rows:,}")
+col2.metric("Unique CAS Substances", f"{unique_cas:,}")
+
+sources_list = ["All Sources"] + [
+    r[0]
+    for r in conn.execute(
+        "SELECT DISTINCT source_url FROM substances ORDER BY source_url"
+    ).fetchall()
+]
+filter_col1, filter_col2 = st.columns([2, 1])
+search_query = filter_col1.text_input(
+    "🔍 Search across all substances by Chemical Name or CAS Number:"
+)
+selected_source = filter_col2.selectbox("Filter by Regulation / Source:", sources_list)
+
+query_parts = [
+    "SELECT cas_number AS 'CAS Number',",
+    "chemical_name AS 'Chemical Name',",
+    "status_or_limit AS 'Status / Notes',",
+    "source_url AS 'Regulation / Source',",
+    "last_updated AS 'Last Updated'",
+    "FROM substances WHERE 1=1",
+]
+params = []
+
+if search_query:
+    query_parts.append("AND (cas_number LIKE ? OR chemical_name LIKE ?)")
+    p = f"%{search_query.strip()}%"
+    params.extend([p, p])
+
+if selected_source != "All Sources":
+    query_parts.append("AND source_url = ?")
+    params.append(selected_source)
+
+query_parts.append("LIMIT 500")
+final_sql = " ".join(query_parts)
+
+df_display = pd.read_sql_query(final_sql, conn, params=params)
+
+if len(df_display) == 500:
+    st.caption(
+        "Showing first 500 matching rows for browser speed. Use the search box or source filter to narrow results."
+    )
+
+st.dataframe(df_display, use_container_width=True, hide_index=True)
