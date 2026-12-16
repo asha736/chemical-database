@@ -2,8 +2,8 @@ name: Auto-Update Chemical Database
 
 on:
   schedule:
-    - cron: '0 2 * * *' # Runs automatically every day
-  workflow_dispatch:       # Also lets you click "Run workflow" manually anytime
+    - cron: '0 2 * * 1' # Runs automatically every Monday
+  workflow_dispatch:       # Lets you click "Run workflow" anytime
 
 permissions:
   contents: write
@@ -20,12 +20,12 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install tools and real Chrome browser
+      - name: Install Playwright and Chromium browser
         run: |
           pip install pandas openpyxl lxml beautifulsoup4 playwright
           playwright install chromium
 
-      - name: Run automatic website reader
+      - name: Run browser bot (accepts legal notice & downloads lists)
         run: python scraper.py
 
       - name: Save updated database to website
