@@ -1,4 +1,5 @@
 import gc
+import glob
 import io
 import os
 import re
@@ -26,49 +27,90 @@ PRESET_SOURCES = {
 CAS_REGEX = re.compile(r"^\d{2,7}-\d{2}-\d$")
 
 
-# --- DATABASE SETUP (Auto-upgrades old schema cleanly) ---
+def reset_db_files():
+    """Deletes corrupted SQLite database and WAL/SHM journal files."""
+    for f in glob.glob("chemicals.db*"):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+
+# --- DATABASE SETUP (Auto-heals malformed DB & upgrades old schema) ---
 def init_and_migrate_db():
+    for attempt in range(2):
+        try:
+            conn = sqlite3.connect("chemicals.db", check_same_thread=False)
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA cache_size = -64000;")
+
+            # Run quick integrity check on startup
+            integrity = conn.execute("PRAGMA integrity_check;").fetchone()[0]
+            if integrity.lower() != "ok":
+                conn.close()
+                reset_db_files()
+                continue
+
+            table_info = conn.execute("PRAGMA table_info(substances)").fetchall()
+            pk_cols = [row[1] for row in table_info if row[5] > 0]
+
+            if table_info and pk_cols != ["cas_number", "source_url"]:
+                conn.execute("DROP TABLE IF EXISTS substances_new")
+                conn.execute("""
+                    CREATE TABLE substances_new (
+                        cas_number TEXT,
+                        chemical_name TEXT,
+                        status_or_limit TEXT,
+                        source_url TEXT,
+                        last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (cas_number, source_url)
+                    )
+                """)
+                conn.execute("""
+                    INSERT OR IGNORE INTO substances_new (cas_number, chemical_name, status_or_limit, source_url, last_updated)
+                    SELECT cas_number, chemical_name, status_or_limit, COALESCE(source_url, 'Legacy'), last_updated
+                    FROM substances
+                """)
+                conn.execute("DROP TABLE substances")
+                conn.execute("ALTER TABLE substances_new RENAME TO substances")
+            else:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS substances (
+                        cas_number TEXT,
+                        chemical_name TEXT,
+                        status_or_limit TEXT,
+                        source_url TEXT,
+                        last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (cas_number, source_url)
+                    )
+                """)
+
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_chem_name ON substances(chemical_name);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_cas ON substances(cas_number);")
+            conn.commit()
+            return conn
+        except sqlite3.DatabaseError:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            reset_db_files()
+
+    # Final clean creation
     conn = sqlite3.connect("chemicals.db", check_same_thread=False)
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA synchronous = NORMAL;")
-    conn.execute("PRAGMA cache_size = -64000;")
-
-    table_info = conn.execute("PRAGMA table_info(substances)").fetchall()
-    pk_cols = [row[1] for row in table_info if row[5] > 0]
-
-    if table_info and pk_cols != ["cas_number", "source_url"]:
-        conn.execute("DROP TABLE IF EXISTS substances_new")
-        conn.execute("""
-            CREATE TABLE substances_new (
-                cas_number TEXT,
-                chemical_name TEXT,
-                status_or_limit TEXT,
-                source_url TEXT,
-                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (cas_number, source_url)
-            )
-        """)
-        conn.execute("""
-            INSERT OR IGNORE INTO substances_new (cas_number, chemical_name, status_or_limit, source_url, last_updated)
-            SELECT cas_number, chemical_name, status_or_limit, COALESCE(source_url, 'Legacy'), last_updated
-            FROM substances
-        """)
-        conn.execute("DROP TABLE substances")
-        conn.execute("ALTER TABLE substances_new RENAME TO substances")
-    else:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS substances (
-                cas_number TEXT,
-                chemical_name TEXT,
-                status_or_limit TEXT,
-                source_url TEXT,
-                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (cas_number, source_url)
-            )
-        """)
-
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_chem_name ON substances(chemical_name);")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_cas ON substances(cas_number);")
+    conn.execute("""
+        CREATE TABLE substances (
+            cas_number TEXT,
+            chemical_name TEXT,
+            status_or_limit TEXT,
+            source_url TEXT,
+            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (cas_number, source_url)
+        )
+    """)
+    conn.execute("CREATE INDEX idx_chem_name ON substances(chemical_name);")
+    conn.execute("CREATE INDEX idx_cas ON substances(cas_number);")
     conn.commit()
     return conn
 
@@ -97,8 +139,8 @@ def detect_columns(headers):
     )
     status_keywords = (
         "status", "limit", "threshold", "reason", "category", "list",
-        "ec", "ecno", "ecnumber", "entry", "group", "activity", "flag",
-        "type", "toxicity", "hazard", "classification", "restriction",
+        "tags", "ec", "ecno", "ecnumber", "entry", "group", "activity",
+        "flag", "type", "toxicity", "hazard", "classification", "restriction",
         "notes", "remark", "regulatory", "scope",
     )
 
@@ -554,6 +596,15 @@ if uploaded_files:
                 st.sidebar.error(f"{up_file.name} error: {e}")
             finally:
                 gc.collect()
+
+st.sidebar.markdown("---")
+if st.sidebar.button("🗑️ Reset / Repair Database"):
+    try:
+        conn.close()
+    except Exception:
+        pass
+    reset_db_files()
+    st.rerun()
 
 # --- MAIN AREA: SEARCH & FILTER ---
 col1, col2 = st.columns(2)
