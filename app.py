@@ -3,7 +3,7 @@ import io
 import os
 import re
 import sqlite3
-from urllib.parse import quote, urljoin
+from urllib.parse import urljoin
 import zipfile
 import openpyxl
 import pandas as pd
@@ -26,34 +26,54 @@ PRESET_SOURCES = {
 CAS_REGEX = re.compile(r"^\d{2,7}-\d{2}-\d$")
 
 
-# --- DATABASE SETUP (Auto-reloads when GitHub updates chemicals.db) ---
-def get_db_mtime():
-    return os.path.getmtime("chemicals.db") if os.path.exists("chemicals.db") else 0
-
-
-@st.cache_resource
-def get_connection(_mtime):
+# --- DATABASE SETUP (Auto-upgrades old schema cleanly) ---
+def init_and_migrate_db():
     conn = sqlite3.connect("chemicals.db", check_same_thread=False)
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = NORMAL;")
     conn.execute("PRAGMA cache_size = -64000;")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS substances (
-            cas_number TEXT,
-            chemical_name TEXT,
-            status_or_limit TEXT,
-            source_url TEXT,
-            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (cas_number, source_url)
-        )
-    """)
+
+    table_info = conn.execute("PRAGMA table_info(substances)").fetchall()
+    pk_cols = [row[1] for row in table_info if row[5] > 0]
+
+    if table_info and pk_cols != ["cas_number", "source_url"]:
+        conn.execute("DROP TABLE IF EXISTS substances_new")
+        conn.execute("""
+            CREATE TABLE substances_new (
+                cas_number TEXT,
+                chemical_name TEXT,
+                status_or_limit TEXT,
+                source_url TEXT,
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (cas_number, source_url)
+            )
+        """)
+        conn.execute("""
+            INSERT OR IGNORE INTO substances_new (cas_number, chemical_name, status_or_limit, source_url, last_updated)
+            SELECT cas_number, chemical_name, status_or_limit, COALESCE(source_url, 'Legacy'), last_updated
+            FROM substances
+        """)
+        conn.execute("DROP TABLE substances")
+        conn.execute("ALTER TABLE substances_new RENAME TO substances")
+    else:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS substances (
+                cas_number TEXT,
+                chemical_name TEXT,
+                status_or_limit TEXT,
+                source_url TEXT,
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (cas_number, source_url)
+            )
+        """)
+
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chem_name ON substances(chemical_name);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cas ON substances(cas_number);")
     conn.commit()
     return conn
 
 
-conn = get_connection(get_db_mtime())
+conn = init_and_migrate_db()
 
 
 # --- SMART COLUMN & CONTENT DETECTION ---
@@ -140,7 +160,6 @@ def infer_columns_from_rows(sample_rows):
 
 
 def clean_identifier(cas_val, name_val):
-    """Allows rows even if CAS is '-' or blank by falling back to a unique name key so no regulatory substance is lost."""
     cas = str(cas_val).strip() if cas_val is not None else ""
     name = str(name_val).strip() if name_val is not None else ""
 
@@ -157,6 +176,10 @@ def clean_identifier(cas_val, name_val):
 
 
 def bulk_upsert_batch(cursor, batch):
+    deduped = {}
+    for cas, name, status, source in batch:
+        deduped[(cas, source)] = (cas, name, status, source)
+
     cursor.executemany(
         """
         INSERT INTO substances (cas_number, chemical_name, status_or_limit, source_url, last_updated)
@@ -166,12 +189,11 @@ def bulk_upsert_batch(cursor, batch):
             status_or_limit=excluded.status_or_limit,
             last_updated=CURRENT_TIMESTAMP
         """,
-        batch,
+        list(deduped.values()),
     )
 
 
 def ingest_dataframe(df, source_label):
-    """Handles any DataFrame, including shifted headers and rows without CAS numbers."""
     if df is None or df.empty:
         return False, "The extracted table is empty."
 
@@ -189,7 +211,7 @@ def ingest_dataframe(df, source_label):
         cas_idx, name_idx, status_idx = infer_columns_from_rows(df.head(30).values.tolist())
 
     if cas_idx is None or name_idx is None:
-        return False, f"Unrecognized columns: {list(df.columns)[:8]}"
+        return False, "Table does not contain chemical CAS/Name columns."
 
     cursor = conn.cursor()
     batch = []
@@ -215,7 +237,6 @@ def ingest_dataframe(df, source_label):
 
 
 def stream_excel_to_db(file_obj, source_label, progress_bar=None, status_text=None):
-    """Scans ALL sheets in an Excel workbook so multi-tab master files always import cleanly."""
     wb = openpyxl.load_workbook(file_obj, read_only=True, data_only=True)
     cursor = conn.cursor()
     total_processed = 0
@@ -242,7 +263,6 @@ def stream_excel_to_db(file_obj, source_label, progress_bar=None, status_text=No
         if cas_idx is None or name_idx is None:
             cas_idx, name_idx, status_idx = infer_columns_from_rows(buffered_rows)
 
-        # Skip cover/instruction tabs that have no chemical data
         if cas_idx is None or name_idx is None:
             continue
 
@@ -290,7 +310,6 @@ def stream_excel_to_db(file_obj, source_label, progress_bar=None, status_text=No
 
 
 def stream_csv_to_db(file_obj, source_label, progress_bar=None, status_text=None):
-    """Handles UTF-8, Latin-1/Windows-1252, comma, semicolon, and tab-delimited CSVs."""
     raw_bytes = file_obj.read() if hasattr(file_obj, "read") else file_obj
     text_stream = None
     for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
@@ -303,7 +322,6 @@ def stream_csv_to_db(file_obj, source_label, progress_bar=None, status_text=None
     if text_stream is None:
         return False, "Could not decode CSV file text encoding."
 
-    # Auto-detect comma vs semicolon vs tab separator
     first_lines = text_stream.getvalue()[:4096]
     sep = ";" if first_lines.count(";") > first_lines.count(",") else ("\t" if first_lines.count("\t") > first_lines.count(",") else ",")
     text_stream.seek(0)
@@ -356,22 +374,35 @@ def stream_csv_to_db(file_obj, source_label, progress_bar=None, status_text=None
 
 def process_zip_bytes(zip_bytes, source_label, progress_bar=None, status_text=None):
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        data_files = [
-            f for f in zf.infolist()
-            if not f.is_dir() and f.filename.lower().endswith((".csv", ".xlsx"))
-        ]
+        data_files = sorted(
+            [
+                f for f in zf.infolist()
+                if not f.is_dir() and f.filename.lower().endswith((".csv", ".xlsx"))
+            ],
+            key=lambda f: f.file_size,
+            reverse=True,
+        )
         if not data_files:
             return False, "No .csv or .xlsx files found inside the .zip archive."
 
-        target_file = max(data_files, key=lambda f: f.file_size)
-        if status_text:
-            status_text.text(f"Extracting {target_file.filename} from ZIP...")
+        any_success = False
+        messages = []
+        for target_file in data_files:
+            if status_text:
+                status_text.text(f"Extracting {target_file.filename} from ZIP...")
+            with zf.open(target_file) as extracted_stream:
+                data = extracted_stream.read()
+                if target_file.filename.lower().endswith(".csv"):
+                    ok, msg = stream_csv_to_db(data, source_label, progress_bar, status_text)
+                else:
+                    ok, msg = stream_excel_to_db(io.BytesIO(data), source_label, progress_bar, status_text)
+                if ok:
+                    any_success = True
+                    messages.append(f"{target_file.filename}: {msg}")
 
-        with zf.open(target_file) as extracted_stream:
-            data = extracted_stream.read()
-            if target_file.filename.lower().endswith(".csv"):
-                return stream_csv_to_db(data, source_label, progress_bar, status_text)
-            return stream_excel_to_db(io.BytesIO(data), source_label, progress_bar, status_text)
+        if any_success:
+            return True, " | ".join(messages)
+        return False, "ZIP files did not contain recognizable CAS/Chemical Name columns."
 
 
 def smart_get(url):
@@ -379,7 +410,7 @@ def smart_get(url):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
-    resp = requests.get(url, headers=headers, timeout=30)
+    resp = requests.get(url, headers=headers, timeout=40)
     resp.raise_for_status()
     return resp
 
@@ -398,19 +429,27 @@ def fetch_from_url(target_url, custom_label=None):
             return stream_excel_to_db(io.BytesIO(response.content), source_label)
 
         soup = BeautifulSoup(response.text, "lxml")
-        for a in soup.find_all("a", href=True):
-            href = a["href"]
-            txt = a.get_text(" ", strip=True).lower()
-            if ".zip" in href.lower() and "access" not in txt:
-                try:
-                    file_resp = smart_get(urljoin(target_url, href))
-                    ok, msg = process_zip_bytes(file_resp.content, source_label)
-                    if ok:
-                        return True, f"Auto-extracted ZIP: {msg}"
-                except Exception:
-                    continue
+        all_links = soup.find_all("a", href=True)
 
-        for a in soup.find_all("a", href=True):
+        zip_links = [
+            a for a in all_links
+            if ".zip" in a["href"].lower() and "access" not in a.get_text(" ", strip=True).lower()
+        ]
+        zip_links.sort(
+            key=lambda a: any(k in (a["href"] + a.get_text()).lower() for k in ("tsca", "inv", "csv", "chem", "list")),
+            reverse=True,
+        )
+
+        for a in zip_links:
+            try:
+                file_resp = smart_get(urljoin(target_url, a["href"]))
+                ok, msg = process_zip_bytes(file_resp.content, source_label)
+                if ok:
+                    return True, f"Auto-extracted ZIP: {msg}"
+            except Exception:
+                continue
+
+        for a in all_links:
             href = a["href"]
             if any(ext in href.lower() for ext in [".csv", ".xlsx"]):
                 try:
@@ -425,12 +464,14 @@ def fetch_from_url(target_url, custom_label=None):
                     continue
 
         tables = pd.read_html(io.StringIO(response.text))
-        if tables:
-            return ingest_dataframe(max(tables, key=len), source_label)
+        for tbl in sorted(tables, key=len, reverse=True):
+            ok, msg = ingest_dataframe(tbl, source_label)
+            if ok:
+                return True, msg
 
-        return False, "No downloadable dataset or HTML table found on this URL."
+        return False, "No downloadable dataset or chemical table found on this URL."
     except Exception as e:
-        return False, f"Blocked or unreachable from cloud ({e})."
+        return False, f"Sync error ({e})."
 
 
 # --- SIDEBAR: DATA INGESTION ---
