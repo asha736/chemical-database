@@ -2,7 +2,7 @@ import gc
 import io
 import re
 import sqlite3
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 import zipfile
 import openpyxl
 import pandas as pd
@@ -12,11 +12,21 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 
 # --- PAGE CONFIGURATION ---
-st.set_page_config(page_title="Chemical Substance Database", layout="wide")
-st.title("🧪 High-Volume Chemical & Regulatory Substance Database")
+st.set_page_config(page_title="Global Chemical Regulatory Database", layout="wide")
+st.title("🧪 Global Chemical & Regulatory Substance Database")
+
+# --- PRESET OFFICIAL REGULATORY SOURCES ---
+PRESET_SOURCES = {
+    "EU REACH SVHC Candidate List": "https://echa.europa.eu/candidate-list-table",
+    "EU REACH Authorisation List (Annex XIV)": "https://echa.europa.eu/authorisation-list",
+    "EU REACH Restriction List (Annex XVII)": "https://echa.europa.eu/substances-restricted-under-reach",
+    "EU POPs Regulation List": "https://echa.europa.eu/list-of-substances-subject-to-pops-regulation",
+    "US EPA TSCA Inventory (Auto-ZIP)": "https://www.epa.gov/tsca-inventory/how-access-tsca-inventory",
+    "California Prop 65 List (Auto-Excel)": "https://oehha.ca.gov/proposition-65/proposition-65-list",
+}
 
 
-# --- DATABASE SETUP (Optimized SQLite) ---
+# --- DATABASE SETUP (Optimized SQLite for 1M+ Rows) ---
 @st.cache_resource
 def get_connection():
     conn = sqlite3.connect("chemicals.db", check_same_thread=False)
@@ -25,15 +35,19 @@ def get_connection():
     conn.execute("PRAGMA cache_size = -64000;")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS substances (
-            cas_number TEXT PRIMARY KEY,
+            cas_number TEXT,
             chemical_name TEXT,
             status_or_limit TEXT,
             source_url TEXT,
-            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (cas_number, source_url)
         )
     """)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_chem_name ON substances(chemical_name);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cas ON substances(cas_number);"
     )
     conn.commit()
     return conn
@@ -85,6 +99,8 @@ def detect_columns(headers):
                     "group",
                     "activity",
                     "flag",
+                    "type",
+                    "toxicity",
                 ]
             )
         ),
@@ -99,10 +115,9 @@ def bulk_upsert_batch(cursor, batch):
         """
         INSERT INTO substances (cas_number, chemical_name, status_or_limit, source_url, last_updated)
         VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(cas_number) DO UPDATE SET
+        ON CONFLICT(cas_number, source_url) DO UPDATE SET
             chemical_name=excluded.chemical_name,
             status_or_limit=excluded.status_or_limit,
-            source_url=excluded.source_url,
             last_updated=CURRENT_TIMESTAMP
     """,
         batch,
@@ -149,7 +164,6 @@ def process_zip_bytes(zip_bytes, source_label, progress_bar=None, status_text=No
         if not data_files:
             return False, "No .csv or .xlsx files found inside the .zip archive."
 
-        # Pick the largest file inside the zip (e.g., TSCAINV_072026.csv over PMNACC)
         target_file = max(data_files, key=lambda f: f.file_size)
         if status_text:
             status_text.text(f"Extracting {target_file.filename} from ZIP...")
@@ -158,148 +172,220 @@ def process_zip_bytes(zip_bytes, source_label, progress_bar=None, status_text=No
             if target_file.filename.lower().endswith(".csv"):
                 return stream_csv_to_db(
                     extracted_stream,
-                    f"{source_label} ({target_file.filename})",
+                    source_label,
                     progress_bar,
                     status_text,
                 )
             else:
                 return stream_excel_to_db(
                     io.BytesIO(extracted_stream.read()),
-                    f"{source_label} ({target_file.filename})",
+                    source_label,
                     progress_bar,
                     status_text,
                 )
 
 
+class SimpleResponse:
+    """Unified wrapper for direct and relayed HTTP responses."""
+    def __init__(self, content, text, headers=None, status_code=200):
+        self.content = content
+        self.text = text
+        self.headers = headers or {}
+        self.status_code = status_code
+
+
 def smart_get(url):
-    """Fetches a URL using a real Chrome TLS fingerprint to bypass 403 blocks."""
+    """
+    4-tier fetcher that automatically opens protected websites:
+    1. Chrome TLS fingerprint (direct)
+    2. Public CORS/Web Proxy Relays (bypasses ECHA/Gov datacenter IP blocks)
+    3. Headless Jina Reader (renders JavaScript-heavy portals like chem.echa.europa.eu)
+    """
     headers = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://www.google.com/",
     }
+
+    # Tier 1: Direct Chrome TLS impersonation
     try:
         resp = cffi_requests.get(
-            url, impersonate="chrome", headers=headers, timeout=40
+            url, impersonate="chrome", headers=headers, timeout=25
         )
-        resp.raise_for_status()
-        return resp
+        if resp.status_code == 200 and len(resp.content) > 300:
+            return SimpleResponse(resp.content, resp.text, resp.headers, 200)
     except Exception:
-        headers["User-Agent"] = (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        pass
+
+    # Tier 2: Public web relays to bypass cloud IP 403 blocks
+    encoded_url = quote(url, safe="")
+    relay_endpoints = [
+        f"https://api.allorigins.win/raw?url={encoded_url}",
+        f"https://corsproxy.io/?{encoded_url}",
+        f"https://api.codetabs.com/v1/proxy?quest={encoded_url}",
+    ]
+    for relay in relay_endpoints:
+        try:
+            r = requests.get(relay, timeout=30)
+            if r.status_code == 200 and len(r.content) > 300:
+                return SimpleResponse(r.content, r.text, r.headers, 200)
+        except Exception:
+            continue
+
+    # Tier 3: Headless browser renderer (converts JS-rendered pages to clean text/tables)
+    try:
+        jina_url = f"https://r.jina.ai/{url}"
+        r = requests.get(
+            jina_url,
+            headers={"Accept": "text/plain", "X-Return-Format": "markdown"},
+            timeout=35,
         )
-        resp = requests.get(url, headers=headers, timeout=40)
-        resp.raise_for_status()
-        return resp
+        if r.status_code == 200 and len(r.text) > 300:
+            return SimpleResponse(
+                r.content, r.text, {"Content-Type": "text/markdown"}, 200
+            )
+    except Exception:
+        pass
 
-
-def extract_cas_from_text(text, source_url):
-    """Fallback parser: extracts CAS numbers (e.g., 50-00-0) and adjacent names from raw page text/JSON."""
-    matches = re.findall(
-        r'"([^"]{3,120})"\s*[,:]\s*"(\d{2,7}-\d{2}-\d)"|(\d{2,7}-\d{2}-\d)\s+([A-Za-z0-9\(\)\[\]\-\s,]{4,100})',
-        text,
+    raise RuntimeError(
+        "All automated access routes were blocked by the target website."
     )
+
+
+def extract_cas_from_text(text, source_label):
+    """Universal parser: extracts CAS numbers and chemical names from Markdown tables, JSON, or raw portal text."""
     batch = []
     seen = set()
-    for m in matches:
-        if m[1]:
-            name, cas = m[0].strip(), m[1].strip()
-        else:
-            cas, name = m[2].strip(), m[3].strip()
-        if cas not in seen and len(name) > 2:
-            seen.add(cas)
-            batch.append((cas, name, "Extracted from Portal", source_url))
+
+    # Pattern A: Markdown pipe tables (e.g., from Jina headless renderer: | Substance Name | 200-001-8 | 50-00-0 |)
+    for line in text.splitlines():
+        if "|" in line:
+            cells = [c.strip() for c in line.split("|") if c.strip()]
+            cas_match = next(
+                (c for c in cells if re.fullmatch(r"\d{2,7}-\d{2}-\d", c)),
+                None,
+            )
+            if cas_match and cas_match not in seen:
+                # Pick longest descriptive text cell that isn't an EC/CAS number
+                name_candidates = [
+                    c
+                    for c in cells
+                    if c != cas_match
+                    and not re.fullmatch(r"\d{3}-\d{3}-\d", c)
+                    and len(c) > 2
+                    and not c.startswith("---")
+                ]
+                if name_candidates:
+                    name = max(name_candidates, key=len)[:200]
+                    seen.add(cas_match)
+                    batch.append(
+                        (cas_match, name, "Synced from Portal", source_label)
+                    )
+
+    # Pattern B: JSON or inline text CAS pairs
+    if not batch:
+        matches = re.findall(
+            r'"([^"]{3,140})"\s*[,:]\s*"(\d{2,7}-\d{2}-\d)"|(\d{2,7}-\d{2}-\d)\s+([A-Za-z0-9\(\)\[\]\-\s,]{4,120})',
+            text,
+        )
+        for m in matches:
+            if m[1]:
+                name, cas = m[0].strip(), m[1].strip()
+            else:
+                cas, name = m[2].strip(), m[3].strip()
+            if cas not in seen and len(name) > 2:
+                seen.add(cas)
+                batch.append((cas, name, "Synced from Portal", source_label))
 
     if not batch:
-        return False, "No structured tables or CAS records detected on this page."
+        return False, "No structured tables or CAS records found on this page."
 
     cursor = conn.cursor()
     bulk_upsert_batch(cursor, batch)
     conn.commit()
-    return (
-        True,
-        f"Extracted {len(batch):,} substances directly from portal data.",
-    )
+    return True, f"Successfully extracted {len(batch):,} substances."
 
 
-def fetch_from_url(target_url):
-    """Multi-method fetcher: handles direct ZIP/CSV/Excel feeds, embedded file links, and HTML tables."""
+def fetch_from_url(target_url, custom_label=None):
+    """Automatically opens and syncs ZIPs, CSVs, Excel files, HTML tables, or JS portals."""
+    source_label = custom_label or target_url
     try:
         response = smart_get(target_url)
         content_type = response.headers.get("Content-Type", "").lower()
 
-        # Case 1A: Direct ZIP download URL (like EPA TSCA Inventory ZIP)
+        # 1. Direct ZIP download
         if "zip" in content_type or target_url.lower().endswith(".zip"):
-            return process_zip_bytes(response.content, target_url)
+            return process_zip_bytes(response.content, source_label)
 
-        # Case 1B: Direct CSV or Excel export link
+        # 2. Direct CSV download
         if "csv" in content_type or target_url.lower().endswith(".csv"):
-            return stream_csv_to_db(io.BytesIO(response.content), target_url)
+            return stream_csv_to_db(io.BytesIO(response.content), source_label)
 
+        # 3. Direct Excel download
         if (
             "spreadsheet" in content_type
             or "excel" in content_type
             or target_url.lower().endswith((".xlsx", ".xls"))
         ):
-            return stream_excel_to_db(io.BytesIO(response.content), target_url)
+            return stream_excel_to_db(io.BytesIO(response.content), source_label)
 
         html_text = response.text
 
-        # Case 2: Page contains an embedded download link for .zip, .csv, or .xlsx
-        soup = BeautifulSoup(html_text, "lxml")
-        for a in soup.find_all("a", href=True):
-            href = a["href"]
-            link_text = a.get_text(" ", strip=True).lower()
-            # Prefer CSV zip over MS Access zip when both are on the page (like EPA TSCA)
-            if ".zip" in href.lower() and "access" not in link_text:
-                file_url = urljoin(target_url, href)
-                try:
-                    file_resp = smart_get(file_url)
-                    ok, msg = process_zip_bytes(file_resp.content, file_url)
-                    if ok:
-                        return True, f"Auto-extracted official ZIP: {msg}"
-                except Exception:
-                    continue
-
-        for a in soup.find_all("a", href=True):
-            href = a["href"]
-            if any(ext in href.lower() for ext in [".csv", ".xlsx", ".xls"]):
-                file_url = urljoin(target_url, href)
-                try:
-                    file_resp = smart_get(file_url)
-                    if ".csv" in href.lower():
-                        ok, msg = stream_csv_to_db(
-                            io.BytesIO(file_resp.content), file_url
+        # 4. Auto-discover embedded .zip, .csv, or .xlsx download links on the page
+        if "markdown" not in content_type:
+            soup = BeautifulSoup(html_text, "lxml")
+            for a in soup.find_all("a", href=True):
+                href = a["href"]
+                link_text = a.get_text(" ", strip=True).lower()
+                if ".zip" in href.lower() and "access" not in link_text:
+                    file_url = urljoin(target_url, href)
+                    try:
+                        file_resp = smart_get(file_url)
+                        ok, msg = process_zip_bytes(
+                            file_resp.content, source_label
                         )
-                    else:
-                        ok, msg = stream_excel_to_db(
-                            io.BytesIO(file_resp.content), file_url
-                        )
+                        if ok:
+                            return True, f"Auto-extracted ZIP: {msg}"
+                    except Exception:
+                        continue
+
+            for a in soup.find_all("a", href=True):
+                href = a["href"]
+                if any(
+                    ext in href.lower() for ext in [".csv", ".xlsx", ".xls"]
+                ):
+                    file_url = urljoin(target_url, href)
+                    try:
+                        file_resp = smart_get(file_url)
+                        if ".csv" in href.lower():
+                            ok, msg = stream_csv_to_db(
+                                io.BytesIO(file_resp.content), source_label
+                            )
+                        else:
+                            ok, msg = stream_excel_to_db(
+                                io.BytesIO(file_resp.content), source_label
+                            )
+                        if ok:
+                            return True, f"Auto-downloaded dataset: {msg}"
+                    except Exception:
+                        continue
+
+            # 5. HTML tables on the page
+            try:
+                tables = pd.read_html(io.StringIO(html_text))
+                if tables:
+                    largest_table = max(tables, key=len)
+                    ok, msg = ingest_dataframe(largest_table, source_label)
                     if ok:
-                        return True, f"Auto-downloaded official dataset: {msg}"
-                except Exception:
-                    continue
+                        return True, msg
+            except ValueError:
+                pass
 
-        # Case 3: Standard HTML tables on the webpage
-        try:
-            tables = pd.read_html(io.StringIO(html_text))
-            if tables:
-                largest_table = max(tables, key=len)
-                ok, msg = ingest_dataframe(largest_table, target_url)
-                if ok:
-                    return True, msg
-        except ValueError:
-            pass
-
-        # Case 4: Dynamic JavaScript/API portal fallback
-        return extract_cas_from_text(html_text, target_url)
+        # 6. Markdown/JS portal fallback parser
+        return extract_cas_from_text(html_text, source_label)
 
     except Exception as e:
-        return (
-            False,
-            f"Could not read URL ({e}). Try uploading the downloaded file directly in Step 2 below.",
-        )
+        return False, f"Sync failed ({e})."
 
 
 def stream_excel_to_db(
@@ -415,14 +501,37 @@ def stream_csv_to_db(
 
 
 # --- SIDEBAR: DATA INGESTION ---
-st.sidebar.header("📥 Update Database")
+st.sidebar.header("📥 Auto-Sync Regulatory Lists")
 
-# Option A: URL Sync
-st.sidebar.subheader("1. Auto-Sync from Official URL")
-url_input = st.sidebar.text_input("Paste official list, CSV, Excel, or ZIP URL:")
-if st.sidebar.button("Fetch & Update from URL"):
+# Section 1: One-Click Sync for All Built-In Official Lists
+st.sidebar.subheader("1. Built-In Global Lists")
+selected_presets = st.sidebar.multiselect(
+    "Select regulatory lists to sync:",
+    options=list(PRESET_SOURCES.keys()),
+    default=list(PRESET_SOURCES.keys()),
+)
+
+if st.sidebar.button("🚀 Auto-Sync Selected Lists", type="primary"):
+    if not selected_presets:
+        st.sidebar.warning("Select at least one regulatory list.")
+    else:
+        for label in selected_presets:
+            url = PRESET_SOURCES[label]
+            with st.sidebar.status(f"Opening {label}...", expanded=False) as status:
+                ok, msg = fetch_from_url(url, custom_label=label)
+                if ok:
+                    status.update(label=f"✅ {label}: {msg}", state="complete")
+                else:
+                    status.update(label=f"⚠️ {label}: {msg}", state="error")
+
+st.sidebar.markdown("---")
+
+# Section 2: Any Custom Website URL
+st.sidebar.subheader("2. Any Other Website URL")
+url_input = st.sidebar.text_input("Paste any official webpage, CSV, Excel, or ZIP URL:")
+if st.sidebar.button("Fetch & Sync Custom URL"):
     if url_input:
-        with st.spinner("Scanning & extracting official dataset..."):
+        with st.spinner("Auto-unblocking & reading website..."):
             success, message = fetch_from_url(url_input.strip())
             if success:
                 st.sidebar.success(message)
@@ -433,8 +542,8 @@ if st.sidebar.button("Fetch & Update from URL"):
 
 st.sidebar.markdown("---")
 
-# Option B: High-Volume Manual Upload (Now supports .zip directly too!)
-st.sidebar.subheader("2. Bulk Upload (.xlsx, .csv, or .zip)")
+# Section 3: Optional Local File Fallback
+st.sidebar.subheader("3. Optional File Upload (1M+ Rows)")
 uploaded_file = st.sidebar.file_uploader(
     "Upload .xlsx, .csv, or .zip", type=["xlsx", "csv", "zip"]
 )
@@ -477,42 +586,31 @@ if uploaded_file is not None:
             del uploaded_file
             gc.collect()
 
-# --- MAIN AREA: FAST DATABASE SEARCH & PAGINATED VIEW ---
-total_count = conn.execute("SELECT COUNT(*) FROM substances").fetchone()[0]
-st.metric("Total Substances in Database", f"{total_count:,}")
+# --- MAIN AREA: FAST DATABASE SEARCH & FILTER ---
+col1, col2 = st.columns(2)
+total_rows = conn.execute("SELECT COUNT(*) FROM substances").fetchone()[0]
+unique_cas = conn.execute(
+    "SELECT COUNT(DISTINCT cas_number) FROM substances"
+).fetchone()[0]
+col1.metric("Total Regulatory Records", f"{total_rows:,}")
+col2.metric("Unique CAS Substances", f"{unique_cas:,}")
 
-search_query = st.text_input(
+# Filter by regulation/source + search box
+sources_list = ["All Sources"] + [
+    r[0]
+    for r in conn.execute(
+        "SELECT DISTINCT source_url FROM substances ORDER BY source_url"
+    ).fetchall()
+]
+filter_col1, filter_col2 = st.columns([2, 1])
+search_query = filter_col1.text_input(
     "🔍 Search across all substances by Chemical Name or CAS Number:"
 )
+selected_source = filter_col2.selectbox("Filter by Regulation / Source:", sources_list)
 
-if search_query:
-    sql = """
-        SELECT cas_number AS 'CAS Number',
-               chemical_name AS 'Chemical Name',
-               status_or_limit AS 'Status / Notes',
-               source_url AS 'Source',
-               last_updated AS 'Last Updated'
-        FROM substances
-        WHERE cas_number LIKE ? OR chemical_name LIKE ?
-        LIMIT 500
-    """
-    param = f"%{search_query.strip()}%"
-    df_display = pd.read_sql_query(sql, conn, params=(param, param))
-    st.caption(f"Showing up to 500 matching results for '{search_query}'.")
-else:
-    sql = """
-        SELECT cas_number AS 'CAS Number',
-               chemical_name AS 'Chemical Name',
-               status_or_limit AS 'Status / Notes',
-               source_url AS 'Source',
-               last_updated AS 'Last Updated'
-        FROM substances
-        LIMIT 500
-    """
-    df_display = pd.read_sql_query(sql, conn)
-    if total_count > 500:
-        st.caption(
-            "Showing first 500 rows for browser speed. Use the search box above to query all records."
-        )
-
-st.dataframe(df_display, use_container_width=True, hide_index=True)
+base_sql = """
+    SELECT cas_number AS 'CAS Number',
+           chemical_name AS 'Chemical Name',
+           status_or_limit AS 'Status / Notes',
+           source_url AS 'Regulation / Source',
+           last_updated AS 'Last Updated
