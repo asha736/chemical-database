@@ -1,5 +1,6 @@
 import gc
 import io
+import os
 import re
 import sqlite3
 from urllib.parse import urljoin
@@ -8,13 +9,16 @@ import openpyxl
 import pandas as pd
 from playwright.sync_api import sync_playwright
 
-SOURCES = {
-    "US EPA TSCA Inventory": "https://www.epa.gov/tsca-inventory/how-access-tsca-inventory",
-    "California Prop 65 List": "https://oehha.ca.gov/sites/default/files/media/downloads/proposition-65//p65chemicalslist.xlsx",
+ECHA_PAGES = {
     "EU REACH SVHC Candidate List": "https://echa.europa.eu/candidate-list-table",
     "EU REACH Authorisation List (Annex XIV)": "https://echa.europa.eu/authorisation-list",
     "EU REACH Restriction List (Annex XVII)": "https://echa.europa.eu/substances-restricted-under-reach",
     "EU POPs Regulation List": "https://echa.europa.eu/list-of-substances-subject-to-pops-regulation",
+}
+
+DIRECT_FEEDS = {
+    "US EPA TSCA Inventory": "https://www.epa.gov/tsca-inventory/how-access-tsca-inventory",
+    "California Prop 65 List": "https://oehha.ca.gov/sites/default/files/media/2025-01/p65chemicalslist.csv",
 }
 
 CAS_REGEX = re.compile(r"^\d{2,7}-\d{2}-\d$")
@@ -48,9 +52,9 @@ def normalize_header(h):
 
 def detect_columns(headers):
     norm_headers = [normalize_header(h) for h in headers]
-    cas_keywords = ("cas", "casno", "casnum", "casnumber", "casvalue", "casrn", "casid", "casregistry")
-    name_keywords = ("chemicalname", "substancename", "substance", "chemical", "name", "chemname", "material", "ingredient", "iupac", "description")
-    status_keywords = ("status", "limit", "threshold", "reason", "category", "list", "ec", "ecno", "entry", "group", "activity", "flag", "type", "toxicity")
+    cas_keywords = ("cas", "casno", "casnum", "casnumber", "casvalue", "casrn", "casid")
+    name_keywords = ("chemicalname", "substancename", "substance", "chemical", "name", "description")
+    status_keywords = ("status", "limit", "reason", "category", "list", "ec", "entry", "toxicity")
 
     cas_idx = next((i for i, c in enumerate(norm_headers) if c in cas_keywords or c.startswith("cas")), None)
     name_idx = next((i for i, c in enumerate(norm_headers) if i != cas_idx and any(k in c for k in name_keywords) and "cas" not in c and c != "ec"), None)
@@ -58,41 +62,22 @@ def detect_columns(headers):
     return cas_idx, name_idx, status_idx
 
 
-def infer_columns_from_rows(sample_rows):
-    if not sample_rows:
-        return None, None, None
-    num_cols = max(len(r) for r in sample_rows if r)
-    cas_scores = [0] * num_cols
-    text_lengths = [0] * num_cols
-    for row in sample_rows:
-        if not row:
-            continue
-        for idx, val in enumerate(row):
-            s = str(val).strip() if val is not None else ""
-            if not s or s.lower() in ("nan", "none", "-"):
-                continue
-            if CAS_REGEX.match(s):
-                cas_scores[idx] += 1
-            elif not s.replace(".", "").isdigit():
-                text_lengths[idx] += len(s)
-    if max(cas_scores) == 0:
-        return None, None, None
-    cas_idx = cas_scores.index(max(cas_scores))
-    name_candidates = [(text_lengths[i], i) for i in range(num_cols) if i != cas_idx]
-    name_idx = max(name_candidates)[1] if name_candidates else None
-    return cas_idx, name_idx, None
-
-
-def is_valid_cas(val):
-    s = str(val).strip()
-    if not s or s.lower() in ("nan", "none", "-", "n/a", "na"):
-        return False
-    return normalize_header(s) not in ("cas", "casno", "casnumber", "casvalue", "casrn", "casid")
+def clean_identifier(cas_val, name_val):
+    cas = str(cas_val).strip() if cas_val is not None else ""
+    name = str(name_val).strip() if name_val is not None else ""
+    if normalize_header(cas) in ("cas", "casno", "casnumber", "casvalue", "casrn", "casid"):
+        return None, None
+    if not name or name.lower() in ("nan", "none", ""):
+        return None, None
+    if not cas or cas.lower() in ("nan", "none", "-", "n/a", "na", "not applicable", "no cas"):
+        cas = f"NO-CAS ({name[:60]})"
+    return cas, name
 
 
 def upsert_rows(conn, rows):
     if not rows:
         return 0
+    deduped = {(r[0], r[3]): r for r in rows}
     cursor = conn.cursor()
     cursor.executemany(
         """
@@ -103,189 +88,163 @@ def upsert_rows(conn, rows):
             status_or_limit=excluded.status_or_limit,
             last_updated=CURRENT_TIMESTAMP
         """,
-        rows,
+        list(deduped.values()),
     )
     conn.commit()
-    return len(rows)
+    return len(deduped)
 
 
-def import_dataframe(conn, df, label):
-    cas_idx, name_idx, status_idx = detect_columns(df.columns)
-    if cas_idx is None or name_idx is None:
-        for r_i in range(min(25, len(df))):
-            c_i, n_i, s_i = detect_columns(df.iloc[r_i].tolist())
-            if c_i is not None and n_i is not None:
-                df = df.iloc[r_i + 1:].reset_index(drop=True)
-                cas_idx, name_idx, status_idx = c_i, n_i, s_i
-                break
-    if cas_idx is None or name_idx is None:
-        cas_idx, name_idx, status_idx = infer_columns_from_rows(df.head(30).values.tolist())
-    if cas_idx is None or name_idx is None:
-        return 0
-
-    batch = []
-    for row in df.itertuples(index=False):
-        if len(row) <= max(cas_idx, name_idx):
-            continue
-        cas = str(row[cas_idx]).strip()
-        name = str(row[name_idx]).strip()
-        status = str(row[status_idx]).strip() if (status_idx is not None and len(row) > status_idx) else "Listed"
-        if is_valid_cas(cas):
-            batch.append((cas, name, status, label))
-    return upsert_rows(conn, batch)
-
-
-def import_excel_bytes(conn, raw_bytes, label):
-    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
-    ws = wb.active
-    rows_iter = ws.iter_rows(values_only=True)
-    cas_idx = name_idx = status_idx = None
-    buffered = []
-    for _ in range(30):
+def import_csv_bytes(conn, raw_bytes, label):
+    text_stream = None
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
         try:
-            row = next(rows_iter)
-        except StopIteration:
+            text_stream = io.StringIO(raw_bytes.decode(enc))
             break
-        buffered.append(row)
-        c_i, n_i, s_i = detect_columns(row)
-        if c_i is not None and n_i is not None:
-            cas_idx, name_idx, status_idx = c_i, n_i, s_i
-            buffered.clear()
-            break
-    if cas_idx is None or name_idx is None:
-        cas_idx, name_idx, status_idx = infer_columns_from_rows(buffered)
-    if cas_idx is None or name_idx is None:
-        wb.close()
+        except UnicodeDecodeError:
+            continue
+    if text_stream is None:
         return 0
 
-    batch = []
-    total = 0
-    for r in buffered + list(rows_iter):
-        if not r or len(r) <= max(cas_idx, name_idx):
-            continue
-        cas = str(r[cas_idx]).strip() if r[cas_idx] is not None else ""
-        name = str(r[name_idx]).strip() if r[name_idx] is not None else ""
-        status = str(r[status_idx]).strip() if (status_idx is not None and len(r) > status_idx and r[status_idx] is not None) else "Listed"
-        if is_valid_cas(cas):
-            batch.append((cas, name, status, label))
-        if len(batch) >= 50000:
-            total += upsert_rows(conn, batch)
-            batch.clear()
-    total += upsert_rows(conn, batch)
-    wb.close()
-    gc.collect()
-    return total
+    first_lines = text_stream.getvalue()[:4096]
+    sep = ";" if first_lines.count(";") > first_lines.count(",") else ("\t" if first_lines.count("\t") > first_lines.count(",") else ",")
+    text_stream.seek(0)
 
-
-def import_csv_stream(conn, stream, label):
     total = 0
     cas_idx = name_idx = status_idx = None
     resolved = False
-    for chunk in pd.read_csv(stream, chunksize=50000, dtype=str, keep_default_na=False, header=None):
+    for chunk in pd.read_csv(text_stream, chunksize=50000, dtype=str, keep_default_na=False, header=None, sep=sep, on_bad_lines="skip"):
         if not resolved:
-            for r_i in range(min(25, len(chunk))):
+            for r_i in range(min(30, len(chunk))):
                 c_i, n_i, s_i = detect_columns(chunk.iloc[r_i].tolist())
                 if c_i is not None and n_i is not None:
                     cas_idx, name_idx, status_idx = c_i, n_i, s_i
                     chunk = chunk.iloc[r_i + 1:]
                     resolved = True
                     break
-            if not resolved:
-                cas_idx, name_idx, status_idx = infer_columns_from_rows(chunk.head(30).values.tolist())
-                resolved = True
         if cas_idx is None or name_idx is None:
             return 0
         batch = []
         for row in chunk.itertuples(index=False):
             if len(row) <= max(cas_idx, name_idx):
                 continue
-            cas = str(row[cas_idx]).strip()
-            name = str(row[name_idx]).strip()
-            status = str(row[status_idx]).strip() if (status_idx is not None and len(row) > status_idx) else "Listed"
-            if is_valid_cas(cas):
-                batch.append((cas, name, status, label))
+            cas, name = clean_identifier(row[cas_idx], row[name_idx])
+            if not cas:
+                continue
+            status = str(row[status_idx]).strip() if (status_idx is not None and len(row) > status_idx and str(row[status_idx]).strip()) else "Listed"
+            batch.append((cas, name, status, label))
         total += upsert_rows(conn, batch)
     gc.collect()
     return total
 
 
-def run_scraper():
+def accept_echa_legal_notice(page):
+    """Finds and checks the ECHA Legal Notice checkbox and clicks Accept/Continue."""
+    page.wait_for_timeout(2500)
+    # 1. Check any legal notice / disclaimer checkbox
+    checkboxes = page.locator("input[type='checkbox']")
+    for i in range(checkboxes.count()):
+        cb = checkboxes.nth(i)
+        try:
+            if cb.is_visible() and not cb.is_checked():
+                cb.check(force=True)
+                page.wait_for_timeout(500)
+        except Exception:
+            pass
+
+    # 2. Click Accept / Agree / Continue button
+    for text in ["Accept", "Agree", "Continue", "OK", "Submit"]:
+        btn = page.locator(f"button:has-text('{text}'), input[type='submit'][value*='{text}']").first
+        try:
+            if btn.count() > 0 and btn.is_visible():
+                btn.click(timeout=3000)
+                page.wait_for_timeout(2500)
+                break
+        except Exception:
+            pass
+
+
+def run_browser_bot():
     conn = init_db()
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            accept_downloads=True,
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         )
         page = context.new_page()
 
-        for label, url in SOURCES.items():
-            print(f"Checking {label}...")
+        # --- PART 1: ECHA Portals (Checks Accept Box + Clicks Export CSV) ---
+        for label, url in ECHA_PAGES.items():
+            print(f"Opening {label}...")
             try:
-                if url.lower().endswith(".xlsx"):
-                    resp = context.request.get(url, timeout=60000)
-                    count = import_excel_bytes(conn, resp.body(), label)
-                    print(f"  -> Synced {count:,} rows from Excel.")
-                    continue
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                accept_echa_legal_notice(page)
 
-                page.goto(url, wait_until="networkidle", timeout=60000)
-                page.wait_for_timeout(3000)
+                # Try clicking ECHA's built-in Export -> CSV button
+                exported = False
+                export_btn = page.locator("button:has-text('Export'), a:has-text('Export')").first
+                if export_btn.count() > 0 and export_btn.is_visible():
+                    export_btn.click()
+                    page.wait_for_timeout(1000)
+                    csv_opt = page.locator("a:has-text('CSV'), button:has-text('CSV'), li:has-text('CSV')").first
+                    if csv_opt.count() > 0:
+                        with page.expect_download(timeout=30000) as download_info:
+                            csv_opt.click()
+                        download = download_info.value
+                        path = download.path()
+                        with open(path, "rb") as f:
+                            count = import_csv_bytes(conn, f.read(), label)
+                        print(f"  -> Exported & synced {count:,} substances from {label}.")
+                        exported = True
 
-                # Dismiss cookie banners if present
-                for btn_text in ["Accept", "Agree", "Allow all", "OK"]:
-                    btn = page.locator(f"button:has-text('{btn_text}')").first
-                    if btn.count() > 0:
-                        try:
-                            btn.click(timeout=2000)
-                            page.wait_for_timeout(1000)
-                        except Exception:
-                            pass
-
-                # Check for ZIP / CSV / Excel download links on the page
-                links = page.eval_on_selector_all("a[href]", "els => els.map(e => ({href: e.href, text: e.innerText}))")
-                downloaded = False
-                for link in links:
-                    href = link["href"]
-                    txt = (link["text"] or "").lower()
-                    if ".zip" in href.lower() and "access" not in txt:
-                        resp = context.request.get(href, timeout=90000)
-                        with zipfile.ZipFile(io.BytesIO(resp.body())) as zf:
-                            data_files = [f for f in zf.infolist() if not f.is_dir() and f.filename.lower().endswith((".csv", ".xlsx"))]
-                            if data_files:
-                                biggest = max(data_files, key=lambda f: f.file_size)
-                                with zf.open(biggest) as f_stream:
-                                    count = import_csv_stream(conn, f_stream, label) if biggest.filename.lower().endswith(".csv") else import_excel_bytes(conn, f_stream.read(), label)
-                                    print(f"  -> Synced {count:,} rows from ZIP.")
-                                    downloaded = True
-                                    break
-                if downloaded:
-                    continue
-
-                # Expand ECHA / portal pagination if dropdown exists
-                selects = page.locator("select")
-                for i in range(selects.count()):
-                    try:
-                        options = selects.nth(i).locator("option").all_inner_texts()
-                        for opt in ["500", "200", "100", "All"]:
-                            if any(opt in o for o in options):
-                                selects.nth(i).select_option(label=next(o for o in options if opt in o))
-                                page.wait_for_timeout(3000)
-                                break
-                    except Exception:
-                        pass
-
-                # Read rendered HTML tables
-                html = page.content()
-                tables = pd.read_html(io.StringIO(html))
-                if tables:
-                    biggest_table = max(tables, key=len)
-                    count = import_dataframe(conn, biggest_table, label)
-                    print(f"  -> Synced {count:,} rows from webpage table.")
+                # Fallback: read HTML table directly if Export button wasn't present
+                if not exported:
+                    tables = pd.read_html(io.StringIO(page.content()))
+                    if tables:
+                        biggest = max(tables, key=len)
+                        cas_idx, name_idx, status_idx = detect_columns(biggest.columns)
+                        if cas_idx is not None and name_idx is not None:
+                            batch = []
+                            for r in biggest.itertuples(index=False):
+                                cas, name = clean_identifier(r[cas_idx], r[name_idx])
+                                if cas:
+                                    st_val = str(r[status_idx]).strip() if status_idx is not None else "Listed"
+                                    batch.append((cas, name, st_val, label))
+                            count = upsert_rows(conn, batch)
+                            print(f"  -> Synced {count:,} substances from table on {label}.")
             except Exception as e:
-                print(f"  -> Skipped {label}: {e}")
+                print(f"  -> Could not read {label}: {e}")
+
+        # --- PART 2: US EPA TSCA & Prop 65 ---
+        try:
+            print("Opening California Prop 65...")
+            resp = context.request.get(DIRECT_FEEDS["California Prop 65 List"], timeout=60000)
+            if resp.status == 200:
+                count = import_csv_bytes(conn, resp.body(), "California Prop 65 List")
+                print(f"  -> Synced {count:,} substances from Prop 65.")
+        except Exception as e:
+            print(f"  -> Prop 65 skipped: {e}")
+
+        try:
+            print("Opening US EPA TSCA Inventory...")
+            page.goto(DIRECT_FEEDS["US EPA TSCA Inventory"], wait_until="domcontentloaded", timeout=60000)
+            links = page.eval_on_selector_all("a[href]", "els => els.map(e => ({href: e.href, text: e.innerText}))")
+            for link in links:
+                if ".zip" in link["href"].lower() and "tsca" in (link["href"] + link["text"]).lower():
+                    resp = context.request.get(link["href"], timeout=90000)
+                    with zipfile.ZipFile(io.BytesIO(resp.body())) as zf:
+                        for f_info in zf.infolist():
+                            if f_info.filename.lower().endswith(".csv"):
+                                with zf.open(f_info) as zf_stream:
+                                    count = import_csv_bytes(conn, zf_stream.read(), "US EPA TSCA Inventory")
+                                    print(f"  -> Synced {count:,} substances from {f_info.filename}.")
+                    break
+        except Exception as e:
+            print(f"  -> TSCA skipped: {e}")
 
         browser.close()
     conn.close()
 
 
 if __name__ == "__main__":
-    run_scraper()
+    run_browser_bot()
