@@ -1,3 +1,5 @@
+import gc
+import io
 import os
 import re
 import sqlite3
@@ -16,6 +18,7 @@ st.title("🧪 Global Chemical & Regulatory Substance Database")
 # --- PRESET CLOUD-FRIENDLY REGULATORY SOURCES ---
 PRESET_SOURCES = {
     "US EPA TSCA Inventory (86,700+ Chemicals)": "https://www.epa.gov/tsca-inventory/how-access-tsca-inventory",
+    "California Prop 65 List (Direct CSV)": "https://oehha.ca.gov/sites/default/files/media/2025-01/p65chemicalslist.csv",
     "California Prop 65 List (Direct Excel)": "https://oehha.ca.gov/sites/default/files/media/downloads/proposition-65//p65chemicalslist.xlsx",
     "EU REACH SVHC Candidate List (EU Open Data API)": "https://data.europa.eu/api/hub/search/datasets/candidate-list-of-substances-of-very-high-concern-for-authorisation",
 }
@@ -81,7 +84,6 @@ def normalize_header(h):
 
 
 def detect_columns(headers):
-    """Matches any variation of CAS, Name, EC, and Status headers."""
     norm_headers = [normalize_header(h) for h in headers]
 
     cas_keywords = (
@@ -125,7 +127,6 @@ def detect_columns(headers):
 
 
 def infer_columns_from_rows(sample_rows):
-    """Infers CAS and Chemical Name columns from actual cell patterns when headers are missing."""
     if not sample_rows:
         return None, None, None
     num_cols = max((len(r) for r in sample_rows if r), default=0)
@@ -407,7 +408,7 @@ def smart_get(url):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": "application/json, text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
-    resp = requests.get(url, headers=headers, timeout=40)
+    resp = requests.get(url, headers=headers, timeout=45)
     resp.raise_for_status()
     return resp
 
@@ -418,7 +419,6 @@ def fetch_from_url(target_url, custom_label=None):
         response = smart_get(target_url)
         content_type = response.headers.get("Content-Type", "").lower()
 
-        # Handle JSON API responses (such as data.europa.eu dataset metadata)
         if "json" in content_type or target_url.startswith("https://data.europa.eu/api/"):
             data = response.json()
             distributions = data.get("result", {}).get("distributions", [])
@@ -491,7 +491,7 @@ def fetch_from_url(target_url, custom_label=None):
 
         return False, "No downloadable dataset or chemical table found on this URL."
     except Exception as e:
-        return False, f"Sync error ({e})."
+        return False, f"Sync error: {type(e).__name__}: {e}"
 
 
 # --- SIDEBAR: DATA INGESTION ---
@@ -501,12 +501,15 @@ st.sidebar.subheader("1. Auto-Sync Open Feeds")
 selected_presets = st.sidebar.multiselect(
     "Select feeds to sync:",
     options=list(PRESET_SOURCES.keys()),
-    default=list(PRESET_SOURCES.keys()),
+    default=[
+        "US EPA TSCA Inventory (86,700+ Chemicals)",
+        "California Prop 65 List (Direct CSV)",
+    ],
 )
 
 if st.sidebar.button("🚀 Sync Selected Feeds", type="primary"):
     for label in selected_presets:
-        with st.sidebar.status(f"Syncing {label}...", expanded=False) as status:
+        with st.sidebar.status(f"Syncing {label}...", expanded=True) as status:
             ok, msg = fetch_from_url(PRESET_SOURCES[label], custom_label=label)
             if ok:
                 status.update(label=f"✅ {label}: {msg}", state="complete")
