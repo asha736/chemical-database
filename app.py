@@ -3,6 +3,7 @@ import io
 import re
 import sqlite3
 from urllib.parse import urljoin
+import zipfile
 import openpyxl
 import pandas as pd
 import requests
@@ -82,6 +83,8 @@ def detect_columns(headers):
                     "ec",
                     "entry",
                     "group",
+                    "activity",
+                    "flag",
                 ]
             )
         ),
@@ -134,6 +137,40 @@ def ingest_dataframe(df, source_label):
     return True, f"Successfully synced {len(batch):,} substances."
 
 
+def process_zip_bytes(zip_bytes, source_label, progress_bar=None, status_text=None):
+    """Automatically opens a .zip archive in memory and imports the largest CSV/Excel inside."""
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        data_files = [
+            f
+            for f in zf.infolist()
+            if not f.is_dir()
+            and f.filename.lower().endswith((".csv", ".xlsx", ".xls"))
+        ]
+        if not data_files:
+            return False, "No .csv or .xlsx files found inside the .zip archive."
+
+        # Pick the largest file inside the zip (e.g., TSCAINV_072026.csv over PMNACC)
+        target_file = max(data_files, key=lambda f: f.file_size)
+        if status_text:
+            status_text.text(f"Extracting {target_file.filename} from ZIP...")
+
+        with zf.open(target_file) as extracted_stream:
+            if target_file.filename.lower().endswith(".csv"):
+                return stream_csv_to_db(
+                    extracted_stream,
+                    f"{source_label} ({target_file.filename})",
+                    progress_bar,
+                    status_text,
+                )
+            else:
+                return stream_excel_to_db(
+                    io.BytesIO(extracted_stream.read()),
+                    f"{source_label} ({target_file.filename})",
+                    progress_bar,
+                    status_text,
+                )
+
+
 def smart_get(url):
     """Fetches a URL using a real Chrome TLS fingerprint to bypass 403 blocks."""
     headers = {
@@ -143,24 +180,22 @@ def smart_get(url):
     }
     try:
         resp = cffi_requests.get(
-            url, impersonate="chrome", headers=headers, timeout=25
+            url, impersonate="chrome", headers=headers, timeout=40
         )
         resp.raise_for_status()
         return resp
     except Exception:
-        # Fallback to standard requests with browser headers
         headers["User-Agent"] = (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         )
-        resp = requests.get(url, headers=headers, timeout=25)
+        resp = requests.get(url, headers=headers, timeout=40)
         resp.raise_for_status()
         return resp
 
 
 def extract_cas_from_text(text, source_url):
     """Fallback parser: extracts CAS numbers (e.g., 50-00-0) and adjacent names from raw page text/JSON."""
-    # Matches standard CAS format: 2-7 digits, hyphen, 2 digits, hyphen, 1 check digit
     matches = re.findall(
         r'"([^"]{3,120})"\s*[,:]\s*"(\d{2,7}-\d{2}-\d)"|(\d{2,7}-\d{2}-\d)\s+([A-Za-z0-9\(\)\[\]\-\s,]{4,100})',
         text,
@@ -184,33 +219,49 @@ def extract_cas_from_text(text, source_url):
     conn.commit()
     return (
         True,
-        f"Bypassed 403 block and extracted {len(batch):,} substances directly from portal data.",
+        f"Extracted {len(batch):,} substances directly from portal data.",
     )
 
 
 def fetch_from_url(target_url):
-    """Multi-method fetcher: bypasses 403, checks direct CSV/Excel feeds, HTML tables, and embedded JSON."""
+    """Multi-method fetcher: handles direct ZIP/CSV/Excel feeds, embedded file links, and HTML tables."""
     try:
         response = smart_get(target_url)
         content_type = response.headers.get("Content-Type", "").lower()
 
-        # Case 1: URL itself is a direct CSV or Excel export link
+        # Case 1A: Direct ZIP download URL (like EPA TSCA Inventory ZIP)
+        if "zip" in content_type or target_url.lower().endswith(".zip"):
+            return process_zip_bytes(response.content, target_url)
+
+        # Case 1B: Direct CSV or Excel export link
         if "csv" in content_type or target_url.lower().endswith(".csv"):
-            df = pd.read_csv(io.BytesIO(response.content), dtype=str)
-            return ingest_dataframe(df, target_url)
+            return stream_csv_to_db(io.BytesIO(response.content), target_url)
 
         if (
             "spreadsheet" in content_type
             or "excel" in content_type
             or target_url.lower().endswith((".xlsx", ".xls"))
         ):
-            df = pd.read_excel(io.BytesIO(response.content), dtype=str)
-            return ingest_dataframe(df, target_url)
+            return stream_excel_to_db(io.BytesIO(response.content), target_url)
 
         html_text = response.text
 
-        # Case 2: Page contains an embedded download link for .csv or .xlsx (common on ECHA list pages)
+        # Case 2: Page contains an embedded download link for .zip, .csv, or .xlsx
         soup = BeautifulSoup(html_text, "lxml")
+        for a in soup.find_all("a", href=True):
+            href = a["href"]
+            link_text = a.get_text(" ", strip=True).lower()
+            # Prefer CSV zip over MS Access zip when both are on the page (like EPA TSCA)
+            if ".zip" in href.lower() and "access" not in link_text:
+                file_url = urljoin(target_url, href)
+                try:
+                    file_resp = smart_get(file_url)
+                    ok, msg = process_zip_bytes(file_resp.content, file_url)
+                    if ok:
+                        return True, f"Auto-extracted official ZIP: {msg}"
+                except Exception:
+                    continue
+
         for a in soup.find_all("a", href=True):
             href = a["href"]
             if any(ext in href.lower() for ext in [".csv", ".xlsx", ".xls"]):
@@ -218,14 +269,13 @@ def fetch_from_url(target_url):
                 try:
                     file_resp = smart_get(file_url)
                     if ".csv" in href.lower():
-                        df = pd.read_csv(
-                            io.BytesIO(file_resp.content), dtype=str
+                        ok, msg = stream_csv_to_db(
+                            io.BytesIO(file_resp.content), file_url
                         )
                     else:
-                        df = pd.read_excel(
-                            io.BytesIO(file_resp.content), dtype=str
+                        ok, msg = stream_excel_to_db(
+                            io.BytesIO(file_resp.content), file_url
                         )
-                    ok, msg = ingest_dataframe(df, file_url)
                     if ok:
                         return True, f"Auto-downloaded official dataset: {msg}"
                 except Exception:
@@ -242,19 +292,21 @@ def fetch_from_url(target_url):
         except ValueError:
             pass
 
-        # Case 4: Dynamic JavaScript/API portal (like chem.echa.europa.eu)
+        # Case 4: Dynamic JavaScript/API portal fallback
         return extract_cas_from_text(html_text, target_url)
 
     except Exception as e:
         return (
             False,
-            f"Could not read URL ({e}). Tip: Paste the specific list page URL (e.g., ECHA Candidate List page) rather than the homepage.",
+            f"Could not read URL ({e}). Try uploading the downloaded file directly in Step 2 below.",
         )
 
 
-def stream_excel_to_db(uploaded_file, progress_bar, status_text):
+def stream_excel_to_db(
+    file_obj, source_label, progress_bar=None, status_text=None
+):
     """Streams .xlsx rows in chunks so 1,000,000+ rows never overload RAM."""
-    wb = openpyxl.load_workbook(uploaded_file, read_only=True, data_only=True)
+    wb = openpyxl.load_workbook(file_obj, read_only=True, data_only=True)
     ws = wb.active
     rows_iter = ws.iter_rows(values_only=True)
 
@@ -262,7 +314,7 @@ def stream_excel_to_db(uploaded_file, progress_bar, status_text):
         headers = next(rows_iter)
     except StopIteration:
         wb.close()
-        return False, "The uploaded Excel file is empty."
+        return False, "The Excel file is empty."
 
     cas_idx, name_idx, status_idx = detect_columns(headers)
     if cas_idx is None or name_idx is None:
@@ -276,7 +328,6 @@ def stream_excel_to_db(uploaded_file, progress_bar, status_text):
     batch = []
     batch_size = 50000
     total_processed = 0
-    source_label = f"Excel: {uploaded_file.name}"
 
     for row in rows_iter:
         if not row or len(row) <= max(cas_idx, name_idx):
@@ -301,7 +352,8 @@ def stream_excel_to_db(uploaded_file, progress_bar, status_text):
             conn.commit()
             total_processed += len(batch)
             batch.clear()
-            status_text.text(f"Synced {total_processed:,} rows...")
+            if status_text:
+                status_text.text(f"Synced {total_processed:,} rows...")
 
     if batch:
         bulk_upsert_batch(cursor, batch)
@@ -311,24 +363,26 @@ def stream_excel_to_db(uploaded_file, progress_bar, status_text):
 
     wb.close()
     gc.collect()
-    progress_bar.progress(100)
+    if progress_bar:
+        progress_bar.progress(100)
     return True, f"Successfully synced {total_processed:,} substances."
 
 
-def stream_csv_to_db(uploaded_file, progress_bar, status_text):
+def stream_csv_to_db(
+    file_obj, source_label, progress_bar=None, status_text=None
+):
     """Streams .csv files in 50,000-row chunks."""
     cursor = conn.cursor()
     total_processed = 0
-    source_label = f"CSV: {uploaded_file.name}"
 
     for chunk in pd.read_csv(
-        uploaded_file, chunksize=50000, dtype=str, keep_default_na=False
+        file_obj, chunksize=50000, dtype=str, keep_default_na=False
     ):
         cas_idx, name_idx, status_idx = detect_columns(chunk.columns)
         if cas_idx is None or name_idx is None:
             return (
                 False,
-                "Header row must contain 'CAS' and 'Substance/Chemical Name' columns.",
+                f"Columns found: {list(chunk.columns)}. Need 'CAS' and 'Name/Substance'.",
             )
 
         cas_col = chunk.columns[cas_idx]
@@ -344,17 +398,19 @@ def stream_csv_to_db(uploaded_file, progress_bar, status_text):
                 if status_col
                 else "Listed"
             )
-            if cas:
+            if cas and cas.lower() not in ("nan", "none", ""):
                 batch.append((cas, name, status, source_label))
 
         if batch:
             bulk_upsert_batch(cursor, batch)
             conn.commit()
             total_processed += len(batch)
-            status_text.text(f"Synced {total_processed:,} rows...")
+            if status_text:
+                status_text.text(f"Synced {total_processed:,} rows...")
 
     gc.collect()
-    progress_bar.progress(100)
+    if progress_bar:
+        progress_bar.progress(100)
     return True, f"Successfully synced {total_processed:,} substances."
 
 
@@ -363,10 +419,10 @@ st.sidebar.header("📥 Update Database")
 
 # Option A: URL Sync
 st.sidebar.subheader("1. Auto-Sync from Official URL")
-url_input = st.sidebar.text_input("Paste official list or dataset URL:")
+url_input = st.sidebar.text_input("Paste official list, CSV, Excel, or ZIP URL:")
 if st.sidebar.button("Fetch & Update from URL"):
     if url_input:
-        with st.spinner("Bypassing bot blocks & scanning official source..."):
+        with st.spinner("Scanning & extracting official dataset..."):
             success, message = fetch_from_url(url_input.strip())
             if success:
                 st.sidebar.success(message)
@@ -377,10 +433,10 @@ if st.sidebar.button("Fetch & Update from URL"):
 
 st.sidebar.markdown("---")
 
-# Option B: High-Volume Manual Upload
-st.sidebar.subheader("2. Bulk Excel / CSV Upload (1M+ Rows)")
+# Option B: High-Volume Manual Upload (Now supports .zip directly too!)
+st.sidebar.subheader("2. Bulk Upload (.xlsx, .csv, or .zip)")
 uploaded_file = st.sidebar.file_uploader(
-    "Upload .xlsx or .csv", type=["xlsx", "csv"]
+    "Upload .xlsx, .csv, or .zip", type=["xlsx", "csv", "zip"]
 )
 if uploaded_file is not None:
     if st.sidebar.button("Import File Data"):
@@ -388,13 +444,27 @@ if uploaded_file is not None:
         status_text = st.sidebar.empty()
         status_text.text("Starting stream import...")
         try:
-            if uploaded_file.name.lower().endswith(".csv"):
+            fname = uploaded_file.name.lower()
+            if fname.endswith(".zip"):
+                success, message = process_zip_bytes(
+                    uploaded_file.read(),
+                    f"ZIP: {uploaded_file.name}",
+                    progress_bar,
+                    status_text,
+                )
+            elif fname.endswith(".csv"):
                 success, message = stream_csv_to_db(
-                    uploaded_file, progress_bar, status_text
+                    uploaded_file,
+                    f"CSV: {uploaded_file.name}",
+                    progress_bar,
+                    status_text,
                 )
             else:
                 success, message = stream_excel_to_db(
-                    uploaded_file, progress_bar, status_text
+                    uploaded_file,
+                    f"Excel: {uploaded_file.name}",
+                    progress_bar,
+                    status_text,
                 )
 
             if success:
