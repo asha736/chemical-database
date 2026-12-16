@@ -1,0 +1,37 @@
+name: Auto-Update Chemical Database
+
+on:
+  schedule:
+    - cron: '0 2 * * *' # Runs automatically every day
+  workflow_dispatch:       # Also lets you click "Run workflow" manually anytime
+
+permissions:
+  contents: write
+
+jobs:
+  update-db:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools and real Chrome browser
+        run: |
+          pip install pandas openpyxl lxml beautifulsoup4 playwright
+          playwright install chromium
+
+      - name: Run automatic website reader
+        run: python scraper.py
+
+      - name: Save updated database to website
+        run: |
+          git config user.name "Chemical Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add chemicals.db
+          git commit -m "Auto-update chemical database" || exit 0
+          git push
