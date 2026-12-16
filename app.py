@@ -38,14 +38,13 @@ def reset_db_files():
 
 # --- DATABASE SETUP (Auto-heals malformed DB & upgrades old schema) ---
 def init_and_migrate_db():
-    for attempt in range(2):
+    for _ in range(2):
         try:
             conn = sqlite3.connect("chemicals.db", check_same_thread=False)
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA cache_size = -64000;")
 
-            # Run quick integrity check on startup
             integrity = conn.execute("PRAGMA integrity_check;").fetchone()[0]
             if integrity.lower() != "ok":
                 conn.close()
@@ -97,7 +96,6 @@ def init_and_migrate_db():
                 pass
             reset_db_files()
 
-    # Final clean creation
     conn = sqlite3.connect("chemicals.db", check_same_thread=False)
     conn.execute("""
         CREATE TABLE substances (
@@ -130,18 +128,20 @@ def detect_columns(headers):
 
     cas_keywords = (
         "cas", "casno", "casnum", "casnumber", "casvalue",
-        "casrn", "casid", "casregistry", "casregistrynumber",
+        "casrn", "casid", "casregistry", "casregistrynumber", "childcasno",
     )
     name_keywords = (
         "chemicalname", "substancename", "substance", "chemical",
         "name", "chemname", "material", "ingredient", "iupac",
         "iupacname", "description", "ident", "compound", "title",
+        "childsubstancename", "substancenameentry",
     )
     status_keywords = (
         "status", "limit", "threshold", "reason", "category", "list",
-        "tags", "ec", "ecno", "ecnumber", "entry", "group", "activity",
-        "flag", "type", "toxicity", "hazard", "classification", "restriction",
-        "notes", "remark", "regulatory", "scope",
+        "tags", "listscontainingthechildsubstance", "sourcelist",
+        "ec", "ecno", "ecnumber", "entry", "group", "activity",
+        "flag", "type", "toxicity", "hazard", "classification",
+        "restriction", "notes", "remark", "regulatory", "scope",
     )
 
     cas_idx = next(
@@ -203,13 +203,13 @@ def clean_identifier(cas_val, name_val):
     cas = str(cas_val).strip() if cas_val is not None else ""
     name = str(name_val).strip() if name_val is not None else ""
 
-    if normalize_header(cas) in ("cas", "casno", "casnumber", "casvalue", "casrn", "casid"):
+    if normalize_header(cas) in ("cas", "casno", "casnumber", "casvalue", "casrn", "casid", "childcasno"):
         return None, None
 
     if not name or name.lower() in ("nan", "none", ""):
         return None, None
 
-    if not cas or cas.lower() in ("nan", "none", "-", "n/a", "na", "not applicable", "no cas"):
+    if not cas or cas.lower() in ("nan", "none", "-", "n/a", "na", "not applicable", "no cas", "name", "ecno"):
         cas = f"NO-CAS ({name[:60]})"
 
     return cas, name
@@ -283,6 +283,10 @@ def stream_excel_to_db(file_obj, source_label, progress_bar=None, status_text=No
     sheets_imported = 0
 
     for sheet_name in wb.sheetnames:
+        # Skip summary/documentation/helper sheets in master workbooks
+        if normalize_header(sheet_name) in ("readme", "summary", "tags", "tagfinder", "sources", "changelog"):
+            continue
+
         ws = wb[sheet_name]
         rows_iter = ws.iter_rows(values_only=True)
         cas_idx = name_idx = status_idx = None
@@ -566,7 +570,10 @@ if st.sidebar.button("Fetch & Sync URL"):
     if url_input:
         with st.spinner("Reading URL..."):
             ok, msg = fetch_from_url(url_input.strip())
-            st.sidebar.success(msg) if ok else st.sidebar.error(msg)
+            if ok:
+                st.sidebar.success(msg)
+            else:
+                st.sidebar.error(msg)
 
 st.sidebar.markdown("---")
 
@@ -591,7 +598,10 @@ if uploaded_files:
                     ok, msg = stream_csv_to_db(up_file.read(), f"Master: {up_file.name}", progress_bar, status_text)
                 else:
                     ok, msg = stream_excel_to_db(up_file, f"Master: {up_file.name}", progress_bar, status_text)
-                st.sidebar.success(f"{up_file.name}: {msg}") if ok else st.sidebar.error(f"{up_file.name}: {msg}")
+                if ok:
+                    st.sidebar.success(f"{up_file.name}: {msg}")
+                else:
+                    st.sidebar.error(f"{up_file.name}: {msg}")
             except Exception as e:
                 st.sidebar.error(f"{up_file.name} error: {e}")
             finally:
