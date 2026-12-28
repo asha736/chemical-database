@@ -1,7 +1,5 @@
-streamlit
-pandas
-requests
-beautifulsoup4
-lxml
-html5lib
-openpyxl
+Plaintext
+pandas>=2.2.0
+openpyxl>=3.1.2
+requests>=2.31.0
+playwright>=1.48.0
