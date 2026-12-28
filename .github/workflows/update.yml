@@ -1,16 +1,18 @@
-name: Auto-Update Chemical Database
+name: Sync All 16 Regulatory Lists
 
 on:
+  workflow_dispatch: # Enables the 1-click "Run workflow" button
   schedule:
-    - cron: '0 2 * * 1' # Runs automatically every Monday
-  workflow_dispatch:       # Lets you click "Run workflow" anytime
+    - cron: "0 6 1 * *" # Runs automatically on the 1st of every month at 06:00 UTC
 
 permissions:
   contents: write
 
 jobs:
-  update-db:
+  sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,20 +20,33 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
-      - name: Install Playwright and Chromium browser
+      - name: Install Python dependencies
         run: |
-          pip install pandas openpyxl lxml beautifulsoup4 playwright
-          playwright install chromium
+          pip install --upgrade pip
+          pip install -r requirements.txt
 
-      - name: Run browser bot (accepts legal notice & downloads lists)
-        run: python scraper.py
+      - name: Install Playwright Chromium
+        run: playwright install --with-deps chromium
 
-      - name: Save updated database to website
+      - name: Run regulatory list sync
+        run: python sync.py
+
+      - name: Upload synced CSV as downloadable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Master_by_CAS_synced
+          path: output/
+
+      - name: Commit updated files back to repository
         run: |
-          git config user.name "Chemical Bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add chemicals.db
-          git commit -m "Auto-update chemical database" || exit 0
-          git push
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add output/
+          if ! git diff --cached --quiet; then
+            git commit -m "Auto-sync 16 regulatory lists ($(date -u +%Y-%m-%d))"
+            git push
+          else
+            echo "No changes to commit."
+          fi
