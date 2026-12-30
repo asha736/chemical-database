@@ -31,19 +31,19 @@ jobs:
         run: playwright install --with-deps chromium
 
       - name: Run regulatory list sync
-        run: python sync.py
+        run: python scraper.py
 
-      - name: Upload synced CSV as downloadable artifact
+      - name: Upload synced database as downloadable artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Master_by_CAS_synced
-          path: output/
+          name: chemicals-database
+          path: chemicals.db
 
       - name: Commit updated files back to repository
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add output/
+          git add chemicals.db
           if ! git diff --cached --quiet; then
             git commit -m "Auto-sync 16 regulatory lists ($(date -u +%Y-%m-%d))"
             git push
